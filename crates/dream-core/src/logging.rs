@@ -99,10 +99,11 @@ struct LoggerInner {
 }
 
 /// Thread-safe tiered maintenance logger with bounded ring buffer, secret sanitization,
-/// revision tracking (for dirty-checked UI), and lock-free disk flushing.
+/// revision tracking (for dirty-checked UI), and serialized disk flushing outside the ring lock.
 #[derive(Clone)]
 pub struct MaintenanceLogger {
     inner: Arc<Mutex<LoggerInner>>,
+    io_lock: Arc<Mutex<()>>,
 }
 
 static GLOBAL_LOGGER: OnceLock<MaintenanceLogger> = OnceLock::new();
@@ -132,6 +133,7 @@ impl MaintenanceLogger {
                 max_file_bytes: 2 * 1024 * 1024,
                 revision: 0,
             })),
+            io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -216,18 +218,23 @@ impl MaintenanceLogger {
             guard.revision = guard.revision.wrapping_add(1);
 
             let needs_mkdir = !guard.dir_created;
-            if guard.file_path.is_some() {
-                guard.dir_created = true;
-            }
             guard
                 .file_path
                 .clone()
                 .map(|path| (path, formatted, guard.max_file_bytes, needs_mkdir))
         };
 
-        // Perform file I/O strictly AFTER dropping the mutex lock.
+        // Perform file I/O serialized by `io_lock` strictly AFTER dropping the ring-buffer lock.
         if let Some((path, formatted, max_bytes, needs_mkdir)) = disk_job {
-            let _ = append_with_rotation(&path, &formatted, max_bytes, needs_mkdir);
+            if let Ok(_io_guard) = self.io_lock.lock() {
+                if append_with_rotation(&path, &formatted, max_bytes, needs_mkdir).is_ok()
+                    && needs_mkdir
+                {
+                    if let Ok(mut guard) = self.inner.lock() {
+                        guard.dir_created = true;
+                    }
+                }
+            }
         }
     }
 
@@ -261,7 +268,7 @@ pub fn redact_secret(secret: &str) -> String {
         return "[empty]".to_string();
     }
     let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 8 {
+    if chars.len() < 14 {
         return "[REDACTED]".to_string();
     }
     let prefix: String = chars[..3].iter().collect();
@@ -269,27 +276,52 @@ pub fn redact_secret(secret: &str) -> String {
     format!("{prefix}****{suffix}")
 }
 
-/// Defense-in-depth log sanitizer that strips accidental API keys, `key=` query secrets,
-/// and `Bearer` tokens even if emitted by upstream HTTP libraries.
+/// Defense-in-depth log sanitizer that strips accidental API keys, `key=` / `api_key=` /
+/// `refresh_token=` / `client_secret=` query/JSON secrets, and `Bearer` tokens (case-insensitive).
 pub fn sanitize_log_message(raw: &str) -> String {
     let mut out = raw.to_string();
-    for marker in [
-        "key=",
-        "api_key=",
-        "access_token=",
-        "Bearer ",
-        "sk-proj-",
-        "sk-ant-",
-        "sk-or-",
-        "sk-",
-        "AIzaSy",
-        "ghp_",
-        "gho_",
-    ] {
+    // Order longer markers before shorter substrings (e.g. "api_key=" before "key=").
+    let prefix_markers: &[(&str, bool)] = &[
+        ("api_key=", true),
+        ("access_token=", true),
+        ("refresh_token=", true),
+        ("client_secret=", true),
+        ("code_verifier=", true),
+        ("\"access_token\":\"", true),
+        ("\"refresh_token\":\"", true),
+        ("\"api_key\":\"", true),
+        ("bearer ", true),
+        ("key=", true),
+        ("sk-proj-", false),
+        ("sk-ant-", false),
+        ("sk-or-", false),
+        ("sk-", false),
+        ("aizasy", false),
+        ("ya29.", false),
+        ("github_pat_", false),
+        ("ghp_", false),
+        ("gho_", false),
+        ("ghr_", false),
+    ];
+
+    for &(marker_lower, keep_prefix) in prefix_markers {
         let mut search_from = 0usize;
-        while let Some(rel) = out[search_from..].find(marker) {
+        while search_from < out.len() {
+            let lowered = out.to_ascii_lowercase();
+            let Some(rel) = lowered[search_from..].find(marker_lower) else {
+                break;
+            };
             let start = search_from + rel;
-            let val_start = start + marker.len();
+            let val_start = start + marker_lower.len();
+            // Avoid false-redacting ordinary hyphenated words like "disk-12345" or "task-failed".
+            if !keep_prefix && start > 0 && out.as_bytes()[start - 1].is_ascii_alphanumeric() {
+                search_from = val_start;
+                continue;
+            }
+            if out[val_start..].starts_with("[REDACTED") {
+                search_from = val_start;
+                continue;
+            }
             let val_end = out[val_start..]
                 .find(|c: char| {
                     c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | ']' | '}' | ',')
@@ -297,8 +329,8 @@ pub fn sanitize_log_message(raw: &str) -> String {
                 .map(|i| val_start + i)
                 .unwrap_or(out.len());
             if val_end > val_start + 4 {
-                let replacement = if marker.ends_with('=') || marker.ends_with(' ') {
-                    format!("{marker}[REDACTED]")
+                let replacement = if keep_prefix {
+                    format!("{}[REDACTED]", &out[start..val_start])
                 } else {
                     "[REDACTED_KEY]".to_string()
                 };
@@ -335,7 +367,14 @@ fn append_with_rotation(
             let _ = fs::rename(path, rotated);
         }
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
     writeln!(file, "{line}")
 }
 
@@ -403,6 +442,7 @@ mod tests {
     fn redacts_secrets_and_sanitizes_log_messages() {
         assert_eq!(redact_secret(""), "[empty]");
         assert_eq!(redact_secret("short"), "[REDACTED]");
+        assert_eq!(redact_secret("123456789"), "[REDACTED]");
         assert_eq!(redact_secret("demo-token-1234567890"), "dem****7890");
 
         let fake_key = concat!("AIza", "SyTestValue123456");
@@ -411,8 +451,11 @@ mod tests {
         assert!(!clean.contains(fake_key));
         assert!(clean.contains("key=[REDACTED]"));
 
-        let bearer = sanitize_log_message("Header Bearer eyJhbGciOiJIUzI1NiJ9.payload");
+        let api_key_q = sanitize_log_message("https://host/v1?api_key=secret123456789&x=1");
+        assert_eq!(api_key_q, "https://host/v1?api_key=[REDACTED]&x=1");
+
+        let bearer = sanitize_log_message("Header bearer eyJhbGciOiJIUzI1NiJ9.payload");
         assert!(!bearer.contains("eyJhbGci"));
-        assert!(bearer.contains("Bearer [REDACTED]"));
+        assert!(bearer.contains("bearer [REDACTED]"));
     }
 }

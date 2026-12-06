@@ -10,10 +10,13 @@ mod world_render;
 
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
-use dream_core::auth::{load_player_config, load_subject_archive, save_player_config, AuthMethod};
-use dream_core::flaw::FlawEvidence;
+use dream_core::auth::{
+    load_player_config, load_subject_archive, save_player_config, AuthMethod, PlayerAiConfig,
+};
+use dream_core::blueprint::AnomalyKind;
+use dream_core::flaw::{FlawCategory, FlawEvidence};
 use dream_core::logging::{log_event, LogLevel, MaintenanceLogger};
-use dream_core::narrative::Language;
+use dream_core::narrative::{Language, SubjectArchive};
 
 use crate::app_state::{
     CommsOverlayState, GameSession, GameState, LogPanelState, LucidCameraState, ToastNotice,
@@ -33,7 +36,8 @@ use crate::runtime_bridge::{AsyncEvent, RuntimeBridge};
 use crate::ui::{
     handle_ui_buttons, handle_ui_keyboard_and_ime, setup_persistent_overlays, spawn_awakening_ui,
     spawn_bedroom_hud, spawn_judging_modal, spawn_playing_hud, spawn_settings_ui, spawn_title_ui,
-    sync_mobile_ime, sync_responsive_ui_scale, update_dynamic_ui,
+    sync_mobile_ime, sync_responsive_ui_scale, update_dynamic_labels,
+    update_hud_bars_and_camera_overlays, update_modal_overlays, update_ui_colors_and_highlights,
 };
 use crate::world_render::{animate_dream_world, sync_dream_chunks, ProceduralAssets};
 
@@ -90,41 +94,10 @@ pub fn run_app() {
     MaintenanceLogger::global().set_min_level(config.log_level);
     let min_level = config.log_level;
 
-    log_event(
-        LogLevel::Info,
-        "bootstrap",
-        format!(
-            "booting Lucid Shutter v0.2.1 (subject=#{:03}, backend={}, lang={}, touch={:?})",
-            archive.next_subject_number,
-            config.backend.label(),
-            config.language.label(),
-            config.touch.scheme
-        ),
-    );
-
     let show_touch_hud =
         cfg!(any(target_os = "android", target_os = "ios")) || config.touch.force_show_touch_hud;
-    let log_panel = LogPanelState {
-        visible: false,
-        filter_tier: min_level,
-    };
 
     let mut app = App::new();
-    app.insert_resource(ClearColor(Color::srgb(0.82, 0.87, 0.89)))
-        .insert_resource(AmbientLight {
-            color: Color::srgb(0.88, 0.91, 0.94),
-            brightness: 210.0,
-        })
-        .insert_resource(GameSession::new(config, archive))
-        .insert_resource(RuntimeBridge::new())
-        .insert_resource(LucidCameraState::default())
-        .insert_resource(ToastNotice::default())
-        .insert_resource(CommsOverlayState::default())
-        .insert_resource(TouchControls {
-            show_touch_hud,
-            ..default()
-        })
-        .insert_resource(log_panel);
 
     let plugins = DefaultPlugins
         .set(LogPlugin {
@@ -142,7 +115,55 @@ pub fn run_app() {
     #[cfg(target_os = "android")]
     let plugins = plugins.disable::<bevy::gilrs::GilrsPlugin>();
 
-    app.add_plugins(plugins)
+    app.add_plugins(plugins);
+
+    // Emit bootstrap event AFTER LogPlugin initializes tracing so it appears in Android logcat / iOS Console!
+    log_event(
+        LogLevel::Info,
+        "bootstrap",
+        format!(
+            "booting Lucid Shutter v{} (subject=#{:03}, backend={}, lang={}, touch={:?})",
+            env!("CARGO_PKG_VERSION"),
+            archive.next_subject_number,
+            config.backend.label(),
+            config.language.label(),
+            config.touch.scheme
+        ),
+    );
+
+    configure_game_app(&mut app, show_touch_hud, config, archive);
+    app.run();
+}
+
+/// Register all Lucid Shutter resources, asset-backed singletons, states, and schedules.
+/// Shared verbatim between production `run_app()` and headless CI ECS smoke tests!
+fn configure_game_app(
+    app: &mut App,
+    show_touch_hud: bool,
+    config: PlayerAiConfig,
+    archive: SubjectArchive,
+) {
+    let min_level = config.log_level;
+    let log_panel = LogPanelState {
+        visible: false,
+        filter_tier: min_level,
+    };
+
+    app.insert_resource(ClearColor(Color::srgb(0.82, 0.87, 0.89)))
+        .insert_resource(AmbientLight {
+            color: Color::srgb(0.88, 0.91, 0.94),
+            brightness: 210.0,
+        })
+        .insert_resource(GameSession::new(config, archive))
+        .insert_resource(RuntimeBridge::new())
+        .insert_resource(LucidCameraState::default())
+        .insert_resource(ToastNotice::default())
+        .insert_resource(CommsOverlayState::default())
+        .insert_resource(TouchControls {
+            show_touch_hud,
+            ..default()
+        })
+        .insert_resource(log_panel)
         // Initialize asset-backed resources via FromWorld BEFORE initial StateTransition / OnEnter(Title)!
         .init_resource::<UiFont>()
         .init_resource::<ProceduralAssets>()
@@ -160,7 +181,7 @@ pub fn run_app() {
         .add_systems(OnEnter(GameState::Awakening), spawn_awakening_ui)
         .add_systems(
             OnEnter(GameState::Bedroom),
-            (enter_reality_bedroom, spawn_bedroom_hud),
+            (enter_reality_bedroom, spawn_bedroom_hud).chain(),
         )
         .add_systems(OnExit(GameState::Bedroom), exit_reality_bedroom)
         .add_systems(
@@ -183,13 +204,15 @@ pub fn run_app() {
                     sync_dream_chunks,
                     animate_dream_world,
                     sync_mobile_ime,
-                    update_dynamic_ui,
+                    update_dynamic_labels,
+                    update_hud_bars_and_camera_overlays,
+                    update_modal_overlays,
+                    update_ui_colors_and_highlights,
                 )
                     .chain(),
             )
                 .chain(),
-        )
-        .run();
+        );
 }
 
 /// Drain asynchronous Tokio AI, A.R.I.A. narrative, screenshot encode, and OAuth results into Bevy ECS.
@@ -233,8 +256,16 @@ fn drain_runtime_bridge_events(
                     .director
                     .fail_chunk_generation_with_fallback(coord, &reason);
             }
-            AsyncEvent::ScreenshotEncoded { run_id, png_base64 } => {
-                if run_id != session.run_id || !cam_state.waiting_for_clean_screenshot {
+            AsyncEvent::ScreenshotEncoded {
+                run_id,
+                capture_nonce,
+                png_base64,
+            } => {
+                if run_id != session.run_id
+                    || capture_nonce != cam_state.capture_nonce
+                    || !cam_state.waiting_for_clean_screenshot
+                    || *state.get() != GameState::Playing
+                {
                     continue;
                 }
                 if let Some(snap) = cam_state.pending_capture.as_mut() {
@@ -250,7 +281,9 @@ fn drain_runtime_bridge_events(
                 reply,
                 from_talkback,
             } => {
-                if run_id != session.run_id {
+                if run_id != session.run_id
+                    || (!from_talkback && *state.get() == GameState::Bedroom)
+                {
                     continue;
                 }
                 if from_talkback {
@@ -262,18 +295,31 @@ fn drain_runtime_bridge_events(
             }
             AsyncEvent::JudgeVerdict {
                 run_id,
+                judge_nonce,
                 snapshot,
                 verdict,
             } => {
-                if run_id != session.run_id || *state.get() != GameState::Judging {
+                if run_id != session.run_id
+                    || !cam_state.awaiting_ai_judge
+                    || judge_nonce != cam_state.judge_nonce
+                    || *state.get() != GameState::Judging
+                {
                     continue;
                 }
                 let zh = session.config.language == Language::Chinese;
                 match verdict {
                     Ok(v) if v.valid => {
+                        // Share per-chunk NE dedup key so normal props in mutated rooms cannot be farmed.
+                        let dedup_key = if snapshot.prop_anomaly == AnomalyKind::None
+                            && v.category == FlawCategory::NonEuclideanMutation
+                        {
+                            format!("ne_room:{}:{}", snapshot.chunk.x, snapshot.chunk.z)
+                        } else {
+                            snapshot.dedup_key()
+                        };
                         let evidence = FlawEvidence {
                             index: session.progress.flaw_count() + 1,
-                            dedup_key: snapshot.dedup_key(),
+                            dedup_key,
                             category: v.category,
                             title: v.title,
                             dream_comment: v.dream_comment,
@@ -354,6 +400,9 @@ fn drain_runtime_bridge_events(
                                 Color::srgb(0.96, 0.80, 0.40),
                                 4.0,
                             );
+                            session.active_field = None;
+                            session.show_virtual_kb = false;
+                            session.virtual_kb_shift = false;
                             cam_state.pending_capture = None;
                             next_state.set(GameState::Playing);
                         }
@@ -391,5 +440,159 @@ fn drain_runtime_bridge_events(
                 let _ = save_player_config(&session.config);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ecs_smoke_tests {
+    use bevy::hierarchy::HierarchyPlugin;
+    use bevy::input::keyboard::KeyboardInput;
+    use bevy::input::mouse::MouseMotion;
+    use bevy::input::touch::TouchInput;
+    use bevy::state::app::StatesPlugin;
+    use bevy::transform::TransformPlugin;
+    use bevy::window::{Ime, PrimaryWindow};
+    use dream_core::blueprint::{AnomalyKind, ChunkCoord, PropKind};
+    use dream_core::director::ChunkLifecycle;
+    use dream_core::flaw::{CaptureTargetSnapshot, FlawCategory};
+
+    use super::*;
+
+    use crate::app_state::SettingsTab;
+    use crate::world_render::DreamWorldEntity;
+
+    fn build_headless_test_app() -> App {
+        dream_core::logging::set_app_log_dir(
+            std::env::temp_dir().join("lucid-shutter-ecs-smoke-logs"),
+        );
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            HierarchyPlugin,
+            TransformPlugin,
+            AssetPlugin::default(),
+            StatesPlugin,
+        ));
+        app.init_asset::<Font>()
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<AudioSource>()
+            .init_resource::<UiScale>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_event::<MouseMotion>()
+            .add_event::<TouchInput>()
+            .add_event::<KeyboardInput>()
+            .add_event::<Ime>();
+
+        app.world_mut().spawn((
+            Window {
+                title: "Lucid Shutter Headless Test".into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+
+        configure_game_app(
+            &mut app,
+            true,
+            PlayerAiConfig::default(),
+            SubjectArchive::default(),
+        );
+        app
+    }
+
+    fn step_state(app: &mut App, next: GameState, frames: usize) {
+        app.world_mut()
+            .resource_mut::<NextState<GameState>>()
+            .set(next);
+        for _ in 0..frames {
+            app.update();
+        }
+        assert_eq!(*app.world().resource::<State<GameState>>().get(), next);
+    }
+
+    /// Headless Bevy ECS regression test: executes EVERY production Startup, OnEnter, OnExit,
+    /// and Update system across ALL 6 GameStates to catch any B0001/B0002 query conflict,
+    /// missing resource, or state-transition panic right in CI!
+    #[test]
+    fn all_systems_and_game_states_run_without_ecs_conflicts() {
+        let mut app = build_headless_test_app();
+
+        // 1) Startup + initial Title state
+        app.update();
+        app.update();
+        assert_eq!(
+            *app.world().resource::<State<GameState>>().get(),
+            GameState::Title
+        );
+
+        // 2) Settings across all 3 tabs + Virtual KB open
+        for tab in [
+            SettingsTab::AiAndAuth,
+            SettingsTab::ControlsAndTouch,
+            SettingsTab::GameAndLogs,
+        ] {
+            {
+                let mut session = app.world_mut().resource_mut::<GameSession>();
+                session.draft_config = Some(session.config.clone());
+                session.settings_tab = tab;
+                session.show_virtual_kb = true;
+            }
+            step_state(&mut app, GameState::Settings, 2);
+            step_state(&mut app, GameState::Title, 1);
+        }
+
+        // 3) Playing (normal, raised viewfinder, comms open, log overlay open)
+        step_state(&mut app, GameState::Playing, 3);
+        app.world_mut().resource_mut::<LucidCameraState>().raised = true;
+        app.world_mut().resource_mut::<CommsOverlayState>().open = true;
+        app.world_mut().resource_mut::<LogPanelState>().visible = true;
+        app.update();
+        app.world_mut().resource_mut::<CommsOverlayState>().open = false;
+        app.world_mut().resource_mut::<LogPanelState>().visible = false;
+
+        // 4) Judging with a populated capture snapshot
+        app.world_mut()
+            .resource_mut::<LucidCameraState>()
+            .pending_capture = Some(CaptureTargetSnapshot {
+            chunk: ChunkCoord::new(0, 0),
+            chunk_state: ChunkLifecycle::Settled,
+            prop_id: Some("test_clock".to_string()),
+            prop_kind: Some(PropKind::WallClock),
+            prop_anomaly: AnomalyKind::BackwardsClock,
+            prop_text: None,
+            flaw_hint: Some("Counter-clockwise clock hand".to_string()),
+            chunk_was_mutated: false,
+            chunk_has_non_euclidean: false,
+            chunk_ambient_note: "Fluorescent hum.".to_string(),
+            player_tag: FlawCategory::PhysicalAnomaly,
+            player_reason: String::new(),
+            screenshot_png_base64: None,
+        });
+        step_state(&mut app, GameState::Judging, 2);
+
+        // 5) Awakening (with chunk peel animation)
+        step_state(&mut app, GameState::Awakening, 2);
+
+        // 6) Bedroom (OnEnter + zero lingering DreamWorldEntitys + hidden 6th flaw epilogue + OnExit)
+        step_state(&mut app, GameState::Bedroom, 2);
+        {
+            let world = app.world_mut();
+            let leftover_dream = world
+                .query_filtered::<Entity, With<DreamWorldEntity>>()
+                .iter(world)
+                .count();
+            assert_eq!(leftover_dream, 0);
+        }
+        app.world_mut()
+            .resource_mut::<GameSession>()
+            .progress
+            .sixth_flaw_found = true;
+        app.update();
+
+        // 7) Clean return to Title (runs OnExit(Bedroom) + OnEnter(Title))
+        step_state(&mut app, GameState::Title, 2);
     }
 }

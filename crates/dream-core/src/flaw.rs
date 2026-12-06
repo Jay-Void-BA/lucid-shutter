@@ -138,7 +138,17 @@ impl DreamRunProgress {
 
     /// Apply false-capture dream backlash; returns true if assimilation hit 100%.
     pub fn apply_backlash(&mut self, amount: f32) -> bool {
-        self.assimilation = (self.assimilation + amount).min(100.0);
+        let safe_amt = if amount.is_finite() {
+            amount.max(0.0)
+        } else {
+            0.0
+        };
+        let base = if self.assimilation.is_finite() {
+            self.assimilation
+        } else {
+            0.0
+        };
+        self.assimilation = (base + safe_amt).clamp(0.0, 100.0);
         self.backlash_timer = 2.6;
         if self.assimilation >= 100.0 {
             self.ending = Some(EndingKind::DeepAssimilation);
@@ -177,12 +187,22 @@ pub fn evaluate_capture_hybrid(
         };
     }
 
-    // 1) Catching AI terrain while still Pending or Weaving -> instant hit (deduped per chunk!).
-    if matches!(
+    let weave_key = format!("weave:{}:{}", snapshot.chunk.x, snapshot.chunk.z);
+    let ne_room_key = format!("ne_room:{}:{}", snapshot.chunk.x, snapshot.chunk.z);
+
+    // 1) Catching AI terrain while still Pending/Weaving, or explicit WeavingGlitch seam prop
+    //    (even during the 1-frame window when chunk_state just settled). Do NOT intercept real
+    //    embedded prop anomalies in a 95%-woven room unless the player explicitly tagged WeavingGlitch.
+    let is_weaving_chunk = matches!(
         snapshot.chunk_state,
         ChunkLifecycle::Pending | ChunkLifecycle::Weaving { .. }
-    ) {
-        let weave_key = format!("weave:{}:{}", snapshot.chunk.x, snapshot.chunk.z);
+    );
+    let wants_weaving_capture = snapshot.prop_anomaly == AnomalyKind::WeavingGlitch
+        || (is_weaving_chunk
+            && (snapshot.prop_anomaly == AnomalyKind::None
+                || (snapshot.player_tag == FlawCategory::WeavingGlitch
+                    && !captured_keys.contains(&weave_key))));
+    if wants_weaving_capture {
         if captured_keys.contains(&weave_key) {
             return JudgeOutcome::InstantRejected {
                 assimilation_added: difficulty.false_capture_assimilation() * 0.5,
@@ -215,16 +235,12 @@ pub fn evaluate_capture_hybrid(
     }
 
     // 2) Non-Euclidean spatial anomalies (behind-the-back shift, weeping chair, spatial loop).
+    //    Unified under per-chunk `ne_room:{x}:{z}` so one mutated/NE room never yields double flaws!
     let room_level_ne = snapshot.prop_anomaly == AnomalyKind::None
         && (snapshot.chunk_was_mutated || snapshot.chunk_has_non_euclidean)
         && snapshot.player_tag == FlawCategory::NonEuclideanMutation;
     if snapshot.prop_anomaly.is_non_euclidean() || room_level_ne {
-        let ne_key = if room_level_ne {
-            format!("ne_room:{}:{}", snapshot.chunk.x, snapshot.chunk.z)
-        } else {
-            key
-        };
-        if captured_keys.contains(&ne_key) {
+        if captured_keys.contains(&ne_room_key) {
             return JudgeOutcome::InstantRejected {
                 assimilation_added: difficulty.false_capture_assimilation() * 0.5,
                 dream_comment: dup_msg(),
@@ -239,7 +255,7 @@ pub fn evaluate_capture_hybrid(
         });
         return JudgeOutcome::InstantAccepted(FlawEvidence {
             index: next_index,
-            dedup_key: ne_key,
+            dedup_key: ne_room_key,
             category: FlawCategory::NonEuclideanMutation,
             title: if zh {
                 format!("非欧空间折叠 ({}, {})", snapshot.chunk.x, snapshot.chunk.z)
@@ -281,8 +297,18 @@ pub fn evaluate_capture_hybrid(
     }
 
     // 4) Semantic signage or custom player explanation -> route to external AI if enabled.
+    //    Block farming normal props inside an already-claimed mutated/NE room via custom reasons.
     let has_custom_reason = !snapshot.player_reason.trim().is_empty();
     let is_semantic = snapshot.prop_anomaly == AnomalyKind::SemanticPlaque;
+    if !is_semantic
+        && (snapshot.chunk_was_mutated || snapshot.chunk_has_non_euclidean)
+        && captured_keys.contains(&ne_room_key)
+    {
+        return JudgeOutcome::InstantRejected {
+            assimilation_added: difficulty.false_capture_assimilation() * 0.5,
+            dream_comment: dup_msg(),
+        };
+    }
     if ai_enabled && (is_semantic || has_custom_reason) {
         return JudgeOutcome::NeedsAiJudge(snapshot.clone());
     }
@@ -439,7 +465,48 @@ mod tests {
     fn false_capture_triggers_assimilation_and_ending_at_100() {
         let mut prog = DreamRunProgress::new();
         assert!(!prog.apply_backlash(40.0));
+        assert!(!prog.apply_backlash(f32::NAN));
+        assert_eq!(prog.assimilation, 40.0);
         assert!(prog.apply_backlash(65.0));
         assert_eq!(prog.ending, Some(EndingKind::DeepAssimilation));
+    }
+
+    #[test]
+    fn non_euclidean_prop_and_room_share_chunk_dedup_key() {
+        let mut snap = base_snapshot();
+        snap.prop_anomaly = AnomalyKind::WeepingShift;
+        snap.chunk_has_non_euclidean = true;
+        let mut keys = HashSet::new();
+        let first = evaluate_capture_hybrid(
+            &snap,
+            &keys,
+            true,
+            Difficulty::Liminal,
+            10.0,
+            1,
+            Language::English,
+        );
+        let ev = match first {
+            JudgeOutcome::InstantAccepted(ev) => ev,
+            other => panic!("expected first acceptance, got {other:?}"),
+        };
+        keys.insert(ev.dedup_key);
+
+        // Capturing a normal prop in the same NE room (even with custom reason) must NOT farm a 2nd flaw!
+        let mut normal_prop = base_snapshot();
+        normal_prop.prop_id = Some("pillar_0".to_string());
+        normal_prop.chunk_has_non_euclidean = true;
+        normal_prop.player_tag = FlawCategory::NonEuclideanMutation;
+        normal_prop.player_reason = "room shifted".to_string();
+        let second = evaluate_capture_hybrid(
+            &normal_prop,
+            &keys,
+            true,
+            Difficulty::Liminal,
+            11.0,
+            2,
+            Language::English,
+        );
+        assert!(matches!(second, JudgeOutcome::InstantRejected { .. }));
     }
 }

@@ -1,6 +1,6 @@
 pub mod prompts;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -42,13 +42,7 @@ const MAX_AI_RESPONSE_BYTES: usize = 1024 * 1024;
 
 impl AiService {
     pub fn new() -> Result<Self, AiError> {
-        let client = reqwest::Client::builder()
-            .user_agent("LucidShutter/0.2.1")
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(24))
-            .build()
-            .map_err(|e| AiError::Http(e.to_string()))?;
+        let client = crate::build_http_client().map_err(|e| AiError::Http(e.to_string()))?;
         Ok(Self { client })
     }
 
@@ -273,7 +267,14 @@ impl AiService {
     ) -> Result<String, AiError> {
         let validated = validate_endpoint_url(&cfg.base_url).map_err(AiError::Http)?;
         let base = validated.trim_end_matches('/');
-        let model = cfg.model.trim();
+        let model = cfg.model.trim().trim_start_matches("models/");
+        if model.is_empty()
+            || model
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '/' | '\\'))
+        {
+            return Err(AiError::Http("Invalid Gemini model name.".to_string()));
+        }
         let url = format!("{base}/models/{model}:generateContent");
 
         let mut parts = vec![json!({ "text": user_prompt })];
@@ -398,6 +399,12 @@ fn extract_openai_text(parsed: &Value) -> Result<String, AiError> {
     if let Some(arr) = content.as_array() {
         let joined = arr
             .iter()
+            .filter(|part| {
+                !matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("thinking" | "reasoning")
+                )
+            })
             .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n");

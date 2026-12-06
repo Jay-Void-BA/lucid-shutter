@@ -338,6 +338,19 @@ impl ChunkBlueprint {
         if self.props.len() > 16 {
             self.props.truncate(16);
         }
+        let open_count = [
+            self.doors.north,
+            self.doors.south,
+            self.doors.east,
+            self.doors.west,
+        ]
+        .into_iter()
+        .filter(|&open| open)
+        .count();
+        if open_count < 2 {
+            self.doors.north = true;
+            self.doors.south = true;
+        }
         for (idx, prop) in self.props.iter_mut().enumerate() {
             if prop.id.trim().is_empty() {
                 prop.id = format!("prop_{idx}");
@@ -367,64 +380,138 @@ impl ChunkBlueprint {
                 prop.pos[1] = 1.65;
             }
         }
-        let open_count = [
-            self.doors.north,
-            self.doors.south,
-            self.doors.east,
-            self.doors.west,
-        ]
-        .into_iter()
-        .filter(|&open| open)
-        .count();
-        if open_count < 2 {
-            self.doors.north = true;
-            self.doors.south = true;
-        }
+        self.enforce_wall_prop_door_clearance();
     }
-}
 
-/// Extract and parse a `ChunkBlueprint` from raw LLM output (handling markdown fences or chatter).
-pub fn parse_blueprint_resilient(raw: &str) -> Result<ChunkBlueprint, String> {
-    let json_slice = extract_json_object(raw).ok_or_else(|| "no JSON object found".to_string())?;
-    let mut blueprint: ChunkBlueprint =
-        serde_json::from_str(json_slice).map_err(|err| format!("invalid blueprint JSON: {err}"))?;
-    blueprint.sanitize();
-    Ok(blueprint)
-}
-
-/// Find the outermost balanced JSON object substring inside an LLM text response.
-pub fn extract_json_object(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let start = trimmed.find('{')?;
-    let bytes = trimmed.as_bytes();
-    let mut depth = 0_i32;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (offset, &byte) in bytes[start..].iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
+    /// Nudge wall-mounted signs/clocks/graffiti with `y < 2.95` out of open doorway spans
+    /// (`[-2.3, +2.3]`) onto solid wall panels (`±3.7`). Called after `sanitize()` and after
+    /// `DreamDirector::reconcile_doors()` whenever doorways change.
+    pub fn enforce_wall_prop_door_clearance(&mut self) {
+        for prop in &mut self.props {
+            let wall_mounted = matches!(
+                prop.kind,
+                PropKind::WallClock | PropKind::Plaque | PropKind::Graffiti | PropKind::ExitSign
+            );
+            if !wall_mounted || prop.pos[1] >= 2.95 {
+                continue;
             }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&trimmed[start..=start + offset]);
+            let near_ns_wall = prop.pos[2].abs() > 5.2;
+            let near_ew_wall = prop.pos[0].abs() > 5.2;
+            if near_ns_wall && prop.pos[0].abs() < 2.3 {
+                let door_open = if prop.pos[2] < 0.0 {
+                    self.doors.north
+                } else {
+                    self.doors.south
+                };
+                if door_open {
+                    prop.pos[0] = if prop.pos[0] >= 0.0 { 3.7 } else { -3.7 };
+                }
+            } else if near_ew_wall && prop.pos[2].abs() < 2.3 {
+                let door_open = if prop.pos[0] > 0.0 {
+                    self.doors.east
+                } else {
+                    self.doors.west
+                };
+                if door_open {
+                    prop.pos[2] = if prop.pos[2] >= 0.0 { 3.7 } else { -3.7 };
                 }
             }
-            _ => {}
         }
     }
-    None
+}
+
+/// Strip `<think>...</think>` reasoning blocks emitted by reasoning LLMs (DeepSeek-R1, Qwen3, etc.).
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut out = raw.to_string();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find("<think>") else {
+            break;
+        };
+        if let Some(rel_end) = lower[start + 7..].find("</think>") {
+            let end = start + 7 + rel_end + 8;
+            out.replace_range(start..end, " ");
+        } else {
+            // Unclosed <think> tag: drop trailing reasoning scratchpad.
+            out.truncate(start);
+            break;
+        }
+    }
+    out
+}
+
+/// Extract all top-level balanced `{...}` JSON candidate substrings from an LLM response.
+pub fn extract_json_objects(raw: &str) -> Vec<&str> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let mut results = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut depth = 0_i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut matched_end = None;
+        for (offset, &byte) in bytes[start..].iter().enumerate() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        matched_end = Some(start + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = matched_end {
+            results.push(&trimmed[start..=end]);
+            i = end + 1;
+        } else {
+            break;
+        }
+    }
+    results
+}
+
+/// Extract and parse a `ChunkBlueprint` from raw LLM output (handling `<think>` blocks,
+/// markdown fences, or prose containing `{...}` before the JSON object).
+pub fn parse_blueprint_resilient(raw: &str) -> Result<ChunkBlueprint, String> {
+    let cleaned = strip_think_blocks(raw);
+    let mut last_err = "no JSON object found".to_string();
+    for candidate in extract_json_objects(&cleaned) {
+        match serde_json::from_str::<ChunkBlueprint>(candidate) {
+            Ok(mut blueprint) => {
+                blueprint.sanitize();
+                return Ok(blueprint);
+            }
+            Err(err) => {
+                last_err = format!("invalid blueprint JSON: {err}");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Find the first outermost balanced JSON object substring inside an LLM text response.
+pub fn extract_json_object(raw: &str) -> Option<&str> {
+    extract_json_objects(raw).into_iter().next()
 }
 
 #[cfg(test)]
@@ -488,5 +575,17 @@ mod tests {
         assert!((bp.props[0].pos[2] - (-5.72)).abs() < 0.001);
         assert_eq!(bp.props[0].anomaly, AnomalyKind::None);
         assert_eq!(bp.props[1].kind, PropKind::Pillar);
+    }
+
+    #[test]
+    fn strips_think_blocks_and_skips_prose_braces_before_json() {
+        let raw = "<think>Considering room {1, 0} with theme {poolroom}...</think>\n\
+                   Here is chunk {1, 0}:\n\
+                   {\"theme\":\"server_core\",\"props\":[{\"id\":\"p\",\"kind\":\"plaque\",\
+                   \"pos\":[0.0,1.75,-5.72]}]}";
+        let bp = parse_blueprint_resilient(raw).expect("should skip think & prose braces");
+        assert_eq!(bp.theme, RoomTheme::ServerCore);
+        // Plaque placed in open North doorway must be nudged onto solid wall panel!
+        assert!(bp.props[0].pos[0].abs() >= 3.5);
     }
 }

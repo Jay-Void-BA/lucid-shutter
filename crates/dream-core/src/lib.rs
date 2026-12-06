@@ -94,7 +94,7 @@ impl Difficulty {
 
 pub fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
-        .user_agent("LucidShutter/0.2.1")
+        .user_agent(concat!("LucidShutter/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(24))

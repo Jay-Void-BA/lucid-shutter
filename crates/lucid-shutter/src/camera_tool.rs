@@ -62,7 +62,7 @@ pub fn attach_handheld_camera(
             .spawn((
                 HandheldCameraModel,
                 Transform::from_xyz(0.19, -0.15, -0.28).with_scale(Vec3::splat(0.58)),
-                Visibility::default(),
+                Visibility::Hidden,
             ))
             .with_children(|cam| {
                 cam.spawn((
@@ -95,7 +95,7 @@ pub fn attach_handheld_camera(
     });
 }
 
-fn prop_kind_localized(kind: PropKind, lang: Language) -> &'static str {
+pub(crate) fn prop_kind_localized(kind: PropKind, lang: Language) -> &'static str {
     match (kind, lang) {
         (PropKind::Pillar, Language::Chinese) => "立柱",
         (PropKind::Chair, Language::Chinese) => "座椅",
@@ -146,6 +146,11 @@ pub fn update_lucid_camera(
 
     // Complete clean screenshot capture (before flash & before Judging modal) with safe fallback timeout!
     if cam_state.waiting_for_clean_screenshot {
+        if *state.get() != GameState::Playing {
+            cam_state.waiting_for_clean_screenshot = false;
+            cam_state.pending_capture = None;
+            return;
+        }
         cam_state.screenshot_wait_timer -= dt;
         if cam_state.screenshot_wait_timer <= 0.0 {
             cam_state.waiting_for_clean_screenshot = false;
@@ -258,7 +263,6 @@ pub fn update_lucid_camera(
         .map(|w| w.cursor_options.grab_mode != CursorGrabMode::None)
         .unwrap_or(false);
     let desktop_shutter = cam_state.raised
-        && !touch.show_touch_hud
         && ((cursor_locked && mouse.just_pressed(MouseButton::Left))
             || keys.just_pressed(KeyCode::Space));
 
@@ -373,6 +377,8 @@ pub fn fire_lucid_shutter(
     cam_state.reason_input.clear();
     cam_state.pending_capture = Some(snapshot);
     cam_state.awaiting_ai_judge = false;
+    cam_state.capture_nonce = cam_state.capture_nonce.wrapping_add(1);
+    cam_state.judge_nonce = cam_state.judge_nonce.wrapping_add(1);
 
     // When Vision AI is active, capture a completely clean frame BEFORE firing the white flash
     // overlay or opening the dark Judging dialog, then encode PNG on a background thread!
@@ -393,10 +399,11 @@ pub fn fire_lucid_shutter(
 fn on_screenshot_captured(
     trigger: Trigger<ScreenshotCaptured>,
     session: Res<GameSession>,
+    cam_state: Res<LucidCameraState>,
     bridge: Res<RuntimeBridge>,
 ) {
     let img = trigger.event().0.clone();
-    bridge.spawn_screenshot_encode(session.run_id, img);
+    bridge.spawn_screenshot_encode(session.run_id, cam_state.capture_nonce, img);
     log_event(
         LogLevel::Debug,
         "camera",
@@ -456,7 +463,13 @@ pub fn submit_pending_capture(
         }
         JudgeOutcome::NeedsAiJudge(snap) => {
             cam_state.awaiting_ai_judge = true;
-            bridge.spawn_ai_judge(session.run_id, session.config.clone(), snap);
+            cam_state.judge_nonce = cam_state.judge_nonce.wrapping_add(1);
+            bridge.spawn_ai_judge(
+                session.run_id,
+                cam_state.judge_nonce,
+                session.config.clone(),
+                snap,
+            );
         }
     }
 }
@@ -473,6 +486,9 @@ pub fn apply_accepted_flaw(
     evidence: FlawEvidence,
 ) {
     let zh = session.config.language == Language::Chinese;
+    session.active_field = None;
+    session.show_virtual_kb = false;
+    session.virtual_kb_shift = false;
     if session.progress.captured_keys.contains(&evidence.dedup_key) {
         cam_state.pending_capture = None;
         cam_state.awaiting_ai_judge = false;
@@ -562,6 +578,9 @@ pub fn apply_rejected_flaw(
     player_pose: Option<([f32; 2], [f32; 2])>,
 ) {
     let zh = session.config.language == Language::Chinese;
+    session.active_field = None;
+    session.show_virtual_kb = false;
+    session.virtual_kb_shift = false;
     cam_state.pending_capture = None;
     cam_state.awaiting_ai_judge = false;
     play_sfx(commands, sfx.backlash.clone());
@@ -613,7 +632,7 @@ pub fn raycast_inspectable(
     let mut wall_t = max_dist;
     for wall in walls.iter() {
         let min = Vec3::new(wall.min.x, 0.0, wall.min.y);
-        let max = Vec3::new(wall.max.x, 3.85, wall.max.y);
+        let max = Vec3::new(wall.max.x, wall.max_y, wall.max.y);
         if let Some(t) = intersect_ray_aabb(origin, dir, min, max) {
             if t > 0.05 && t < wall_t {
                 wall_t = t;
@@ -630,6 +649,12 @@ pub fn raycast_inspectable(
         let inv = gtf.affine().inverse();
         let local_origin = inv.transform_point3(origin);
         let local_dir = inv.transform_vector3(dir);
+        if !local_origin.is_finite()
+            || !local_dir.is_finite()
+            || local_dir.length_squared() < 1e-10
+        {
+            continue;
+        }
         let min = target.center_offset - target.half_extents;
         let max = target.center_offset + target.half_extents;
         if let Some(t) = intersect_ray_aabb(local_origin, local_dir, min, max) {
@@ -652,6 +677,9 @@ pub fn raycast_inspectable(
 }
 
 fn intersect_ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+    if !origin.is_finite() || !dir.is_finite() {
+        return None;
+    }
     let mut tmin = 0.0_f32;
     let mut tmax = f32::INFINITY;
     for axis in 0..3 {
@@ -665,6 +693,9 @@ fn intersect_ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f
             let inv = 1.0 / d;
             let mut t1 = (min[axis] - o) * inv;
             let mut t2 = (max[axis] - o) * inv;
+            if !t1.is_finite() || !t2.is_finite() {
+                return None;
+            }
             if t1 > t2 {
                 std::mem::swap(&mut t1, &mut t2);
             }
@@ -675,9 +706,26 @@ fn intersect_ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f
             }
         }
     }
-    if tmin >= 0.0 {
+    if tmin >= 0.0 && tmin.is_finite() {
         Some(tmin)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray_aabb_rejects_nan_and_computes_exact_hit_distance() {
+        let min = Vec3::splat(-1.0);
+        let max = Vec3::splat(1.0);
+        assert!(intersect_ray_aabb(Vec3::NAN, Vec3::NEG_Z, min, max).is_none());
+        assert!(intersect_ray_aabb(Vec3::ZERO, Vec3::NAN, min, max).is_none());
+
+        let hit = intersect_ray_aabb(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, min, max);
+        assert!((hit.expect("should hit box") - 4.0).abs() < 1e-4);
+        assert!(intersect_ray_aabb(Vec3::new(3.0, 0.0, 5.0), Vec3::NEG_Z, min, max).is_none());
     }
 }

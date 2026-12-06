@@ -149,10 +149,10 @@ impl SubjectArchive {
             }
         };
         self.entries.push(entry);
-        if self.entries.len() > 12 {
+        while self.entries.len() > 12 {
             self.entries.remove(0);
         }
-        self.next_subject_number = self.next_subject_number.max(number + 1);
+        self.next_subject_number = self.next_subject_number.max(number.saturating_add(1));
     }
 
     pub fn note_for(&self, index: usize, lang: Language) -> String {
@@ -247,7 +247,7 @@ impl NarrativeState {
     pub fn push_player_line(&mut self, text: impl Into<String>) {
         let line = text.into();
         self.last_player_message = line.clone();
-        self.rebuttal_count += 1;
+        self.rebuttal_count = self.rebuttal_count.saturating_add(1);
         self.history
             .push((format!("#{:03}", self.subject_number), line));
         if self.history.len() > 10 {
@@ -256,12 +256,18 @@ impl NarrativeState {
     }
 
     pub fn add_instability(&mut self, delta: f32) {
-        self.instability = (self.instability + delta).clamp(0.0, 100.0);
+        let safe_delta = if delta.is_finite() { delta } else { 0.0 };
+        let base = if self.instability.is_finite() {
+            self.instability
+        } else {
+            0.0
+        };
+        self.instability = (base + safe_delta).clamp(0.0, 100.0);
         self.refresh_mood();
     }
 
     pub fn set_act(&mut self, flaw_count: usize) {
-        self.act = (flaw_count as u8).min(5);
+        self.act = flaw_count.min(5) as u8;
         self.refresh_mood();
     }
 

@@ -9,11 +9,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::auth::{validate_endpoint_url, OAuthConfig, OAuthPreset};
-use crate::logging::{log_event, redact_secret, LogLevel};
+use crate::logging::{log_event, redact_secret, sanitize_log_message, LogLevel};
 
 /// Generated RFC 7636 PKCE session secrets held only in RAM during authorization.
 #[derive(Debug, Clone)]
 pub struct PkceSession {
+    pub preset: OAuthPreset,
     pub code_verifier: String,
     pub code_challenge: String,
     pub state: String,
@@ -104,10 +105,11 @@ pub fn build_pkce_session(cfg: &OAuthConfig) -> Result<PkceSession, String> {
     };
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
+    let sep = if auth_url.contains('?') { '&' } else { '?' };
     let authorize_url = match cfg.preset {
         OAuthPreset::OpenRouterPkce => {
             format!(
-                "{auth_url}?callback_url={}&code_challenge={}&code_challenge_method=S256",
+                "{auth_url}{sep}callback_url={}&code_challenge={}&code_challenge_method=S256",
                 percent_encode(&redirect_uri),
                 percent_encode(&challenge),
             )
@@ -119,7 +121,7 @@ pub fn build_pkce_session(cfg: &OAuthConfig) -> Result<PkceSession, String> {
                 );
             }
             let mut url = format!(
-                "{auth_url}?response_type=code&client_id={}&redirect_uri={}&code_challenge={}\
+                "{auth_url}{sep}response_type=code&client_id={}&redirect_uri={}&code_challenge={}\
                  &code_challenge_method=S256&state={}",
                 percent_encode(cfg.client_id.trim()),
                 percent_encode(&redirect_uri),
@@ -135,6 +137,7 @@ pub fn build_pkce_session(cfg: &OAuthConfig) -> Result<PkceSession, String> {
     };
 
     Ok(PkceSession {
+        preset: cfg.preset,
         code_verifier: verifier,
         code_challenge: challenge,
         state,
@@ -149,8 +152,12 @@ pub fn parse_callback_code(raw: &str, expected_state: Option<&str>) -> Result<St
     if trimmed.is_empty() {
         return Err("empty callback input".to_string());
     }
-    // Raw manually-pasted code (no query string) is only accepted when caller explicitly permits it.
+    // Raw manually-pasted code (no query string) is only accepted when caller explicitly permits it
+    // AND the input is not a bare path or URL (e.g. "/callback" or "http://.../callback").
     if !trimmed.contains('?') && !trimmed.contains('=') {
+        if trimmed.starts_with('/') || trimmed.contains("://") {
+            return Err("callback URL is missing query parameter ?code=...".to_string());
+        }
         if expected_state.is_some() {
             return Err(
                 "Please paste the full callback URL (including ?code=...&state=...) for CSRF \
@@ -195,36 +202,45 @@ pub fn parse_callback_code(raw: &str, expected_state: Option<&str>) -> Result<St
         .ok_or_else(|| "no authorization code found in callback".to_string())
 }
 
-/// Open the authorization URL in the default desktop browser (returns false on mobile).
+/// Open a validated HTTPS (or local loopback HTTP) authorization URL in the default desktop
+/// browser (returns false on mobile or on rejected/unsafe URI schemes).
 pub fn open_browser_url(url: &str) -> bool {
+    if validate_endpoint_url(url).is_err() {
+        return false;
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         webbrowser::open(url).is_ok()
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = url;
         false
     }
 }
 
-/// Listen on `127.0.0.1:<port>/callback` for the OAuth redirect callback, gracefully ignoring
-/// browser background probes like `/favicon.ico` and enforcing per-connection read timeouts.
-pub async fn await_loopback_code(
-    port: u16,
+/// Bind the OAuth PKCE loopback TCP listener on `127.0.0.1:<port>` before opening the browser,
+/// preventing `EADDRINUSE` / `ERR_CONNECTION_REFUSED` startup races.
+pub async fn bind_loopback_listener(port: u16) -> Result<TcpListener, String> {
+    let addr = format!("127.0.0.1:{port}");
+    TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("failed to bind loopback {addr}: {e}"))
+}
+
+/// Wait on a pre-bound loopback listener for a valid `GET /callback?code=...` redirect,
+/// ignoring browser probes (`/favicon.ico`, `OPTIONS`, invalid/rogue requests) until deadline.
+pub async fn await_loopback_code_on(
+    listener: TcpListener,
     expected_state: Option<&str>,
     timeout: Duration,
 ) -> Result<String, String> {
-    let addr = format!("127.0.0.1:{port}");
-    let listener = TcpListener::bind(&addr)
-        .await
-        .map_err(|e| format!("failed to bind loopback {addr}: {e}"))?;
-
-    log_event(
-        LogLevel::Info,
-        "oauth",
-        format!("awaiting OAuth PKCE loopback on {addr}"),
-    );
+    if let Ok(addr) = listener.local_addr() {
+        log_event(
+            LogLevel::Info,
+            "oauth",
+            format!("awaiting OAuth PKCE loopback on {addr}"),
+        );
+    }
 
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -238,21 +254,36 @@ pub async fn await_loopback_code(
             .map_err(|_| "timed out waiting for browser OAuth callback".to_string())?;
         let (mut stream, _) = accept_res.map_err(|e| format!("loopback accept failed: {e}"))?;
 
-        let mut buf = [0u8; 4096];
-        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
-            Ok(Ok(n)) if n > 0 => n,
-            _ => continue,
-        };
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let request_target = req
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("");
+        let read_deadline = tokio::time::Instant::now() + remaining.min(Duration::from_secs(5));
+        let mut req_buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        while req_buf.len() < 8192 {
+            let left = read_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(left, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.contains(&b'\n') {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if req_buf.is_empty() {
+            continue;
+        }
+        let req = String::from_utf8_lossy(&req_buf);
+        let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let request_target = parts.next().unwrap_or("");
 
-        // Ignore unrelated browser probes (such as /favicon.ico) so they never abort login!
+        // Ignore unrelated browser probes (such as /favicon.ico or non-GET preflights).
         let path_only = request_target.split('?').next().unwrap_or("");
-        if path_only != "/callback" {
+        if method != "GET" || path_only != "/callback" {
             let not_found =
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(not_found.as_bytes()).await;
@@ -261,24 +292,42 @@ pub async fn await_loopback_code(
         }
 
         let result = parse_callback_code(request_target, expected_state);
-        let body = if result.is_ok() {
-            "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
-             <h2>Lucid Shutter Authorization Complete</h2>\
-             <p>You can close this tab and return to the dream.</p></body></html>"
+        let (status_line, body) = if result.is_ok() {
+            (
+                "HTTP/1.1 200 OK",
+                "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
+                 <h2>Lucid Shutter Authorization Complete</h2>\
+                 <p>You can close this tab and return to the dream.</p></body></html>",
+            )
         } else {
-            "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
-             <h2>Authorization Failed</h2><p>Please check the game log panel.</p></body></html>"
+            (
+                "HTTP/1.1 400 Bad Request",
+                "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
+                 <h2>Invalid Callback</h2><p>Waiting for valid OAuth redirect...</p></body></html>",
+            )
         };
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+            "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
         let _ = stream.write_all(response.as_bytes()).await;
         let _ = stream.shutdown().await;
-        return result;
+        if let Ok(code) = result {
+            return Ok(code);
+        }
     }
+}
+
+/// Convenience wrapper binding `127.0.0.1:<port>` and awaiting a valid callback.
+pub async fn await_loopback_code(
+    port: u16,
+    expected_state: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let listener = bind_loopback_listener(port).await?;
+    await_loopback_code_on(listener, expected_state, timeout).await
 }
 
 #[derive(Deserialize)]
@@ -320,7 +369,8 @@ pub async fn exchange_code_for_token(
         let status = resp.status();
         let text = read_bounded_text(resp, 256 * 1024).await?;
         if !status.is_success() {
-            return Err(format!("OpenRouter PKCE HTTP {status}: {text}"));
+            let snippet = sanitize_and_truncate_error(&text, 240);
+            return Err(format!("OpenRouter PKCE HTTP {status}: {snippet}"));
         }
         let parsed: OpenRouterKeyResp = serde_json::from_str(&text)
             .map_err(|e| format!("failed to decode OpenRouter key response: {e}"))?;
@@ -389,6 +439,15 @@ pub async fn exchange_code_for_token(
     })
 }
 
+pub(crate) fn sanitize_and_truncate_error(raw: &str, max_chars: usize) -> String {
+    let clean = sanitize_log_message(raw);
+    let mut out: String = clean.chars().take(max_chars).collect();
+    if clean.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
 pub(crate) async fn read_bounded_text(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -435,5 +494,10 @@ mod tests {
 
         let direct = parse_callback_code("manual_code_token", None);
         assert_eq!(direct.unwrap(), "manual_code_token");
+
+        // Bare callback path or queryless URL must never be treated as a raw code!
+        assert!(parse_callback_code("/callback", None).is_err());
+        assert!(parse_callback_code("http://127.0.0.1:14555/callback", None).is_err());
+        assert!(!open_browser_url("file:///etc/passwd"));
     }
 }

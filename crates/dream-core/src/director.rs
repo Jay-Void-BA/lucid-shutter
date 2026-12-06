@@ -2,11 +2,14 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::blueprint::{ChunkBlueprint, ChunkCoord};
+use crate::blueprint::{ChunkBlueprint, ChunkCoord, DoorMask};
 use crate::logging::{log_event, LogLevel};
 use crate::narrative::{Language, SubjectArchive};
 use crate::procedural::{generate_procedural_chunk, mutate_chunk_behind_back};
 use crate::{Difficulty, CHUNK_SIZE};
+
+const PENDING_CHUNK_TIMEOUT_SECS: f32 = 30.0;
+const CHUNK_MEMORY_PRUNE_RADIUS: i32 = 12;
 
 /// Visual & logical lifecycle state of a single dream chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -25,7 +28,6 @@ pub struct ManagedChunk {
     pub last_mutation_note: Option<String>,
     pub dirty_render: bool,
     pub requested_at_secs: f32,
-    pub loop_triggered: bool,
 }
 
 /// Output emitted each tick by `DreamDirector` for Bevy systems and async AI workers.
@@ -46,6 +48,8 @@ pub struct DreamDirector {
     pub language: Language,
     pub archive: SubjectArchive,
     pub chunks: HashMap<ChunkCoord, ManagedChunk>,
+    /// Compact doorway archive for pruned distant chunks so backtracking stays aligned without RAM growth.
+    door_memory: HashMap<ChunkCoord, DoorMask>,
     pub elapsed_secs: f32,
     mutation_cooldown: f32,
     max_in_flight: usize,
@@ -62,6 +66,8 @@ impl DreamDirector {
         let mut chunks = HashMap::new();
         let origin = ChunkCoord::new(0, 0);
         let origin_bp = generate_procedural_chunk(origin, seed, difficulty, 0, language, &archive);
+        let mut door_memory = HashMap::new();
+        door_memory.insert(origin, origin_bp.doors);
         chunks.insert(
             origin,
             ManagedChunk {
@@ -72,7 +78,6 @@ impl DreamDirector {
                 last_mutation_note: None,
                 dirty_render: true,
                 requested_at_secs: 0.0,
-                loop_triggered: false,
             },
         );
         Self {
@@ -82,11 +87,19 @@ impl DreamDirector {
             language,
             archive,
             chunks,
+            door_memory,
             elapsed_secs: 0.0,
             mutation_cooldown: difficulty.mutation_interval_secs(),
             max_in_flight: 3,
             void_breach_exposure_secs: 0.0,
         }
+    }
+
+    fn known_doors(&self, coord: ChunkCoord) -> Option<DoorMask> {
+        self.chunks
+            .get(&coord)
+            .and_then(|c| c.blueprint.as_ref().map(|b| b.doors))
+            .or_else(|| self.door_memory.get(&coord).copied())
     }
 
     pub fn in_flight_count(&self) -> usize {
@@ -98,35 +111,35 @@ impl DreamDirector {
 
     /// Reconcile shared walls/doorways with already-generated adjacent chunks so players
     /// NEVER walk through an open doorway straight into a solid wall on the neighbor chunk,
-    /// while ensuring ungenerated edges remain open enough to avoid sealing dead-end pockets.
-    fn reconcile_doors(&self, coord: ChunkCoord, bp: &mut ChunkBlueprint) {
+    /// while preventing sealed 0-door rooms (soft-locks) if all 4 neighbors completed closed!
+    fn reconcile_doors(&mut self, coord: ChunkCoord, bp: &mut ChunkBlueprint) {
         let mut north_locked = false;
         let mut south_locked = false;
         let mut east_locked = false;
         let mut west_locked = false;
 
         let north = ChunkCoord::new(coord.x, coord.z - 1);
-        if let Some(nb) = self.chunks.get(&north).and_then(|c| c.blueprint.as_ref()) {
-            bp.doors.north = nb.doors.south;
+        if let Some(nb) = self.known_doors(north) {
+            bp.doors.north = nb.south;
             north_locked = true;
         }
         let south = ChunkCoord::new(coord.x, coord.z + 1);
-        if let Some(nb) = self.chunks.get(&south).and_then(|c| c.blueprint.as_ref()) {
-            bp.doors.south = nb.doors.north;
+        if let Some(nb) = self.known_doors(south) {
+            bp.doors.south = nb.north;
             south_locked = true;
         }
         let east = ChunkCoord::new(coord.x + 1, coord.z);
-        if let Some(nb) = self.chunks.get(&east).and_then(|c| c.blueprint.as_ref()) {
-            bp.doors.east = nb.doors.west;
+        if let Some(nb) = self.known_doors(east) {
+            bp.doors.east = nb.west;
             east_locked = true;
         }
         let west = ChunkCoord::new(coord.x - 1, coord.z);
-        if let Some(nb) = self.chunks.get(&west).and_then(|c| c.blueprint.as_ref()) {
-            bp.doors.west = nb.doors.east;
+        if let Some(nb) = self.known_doors(west) {
+            bp.doors.west = nb.east;
             west_locked = true;
         }
 
-        let open_count = |d: &crate::blueprint::DoorMask| {
+        let open_count = |d: &DoorMask| {
             [d.north, d.south, d.east, d.west]
                 .into_iter()
                 .filter(|&o| o)
@@ -146,16 +159,34 @@ impl DreamDirector {
                 bp.doors.west = true;
             }
         }
+        // Defense-in-depth: if all 4 neighbors were already locked closed (0 open doors), punch
+        // a matching doorway into one neighbor so the player can NEVER be trapped inside!
+        if open_count(&bp.doors) == 0 {
+            bp.doors.north = true;
+            if let Some(nb_chunk) = self.chunks.get_mut(&north) {
+                if let Some(nb_bp) = nb_chunk.blueprint.as_mut() {
+                    nb_bp.doors.south = true;
+                    nb_bp.enforce_wall_prop_door_clearance();
+                    nb_chunk.dirty_render = true;
+                    self.door_memory.insert(north, nb_bp.doors);
+                }
+            } else if let Some(mem) = self.door_memory.get_mut(&north) {
+                mem.south = true;
+            }
+        }
+        bp.enforce_wall_prop_door_clearance();
     }
 
     /// Deliver an asynchronously generated chunk blueprint (from external AI or local engine).
     pub fn complete_chunk_generation(&mut self, coord: ChunkCoord, mut blueprint: ChunkBlueprint) {
         blueprint.sanitize();
         self.reconcile_doors(coord, &mut blueprint);
+        let doors = blueprint.doors;
         if let Some(chunk) = self.chunks.get_mut(&coord) {
             chunk.blueprint = Some(blueprint);
             chunk.lifecycle = ChunkLifecycle::Weaving { progress: 0.0 };
             chunk.dirty_render = true;
+            self.door_memory.insert(coord, doors);
             log_event(
                 LogLevel::Debug,
                 "director",
@@ -220,16 +251,46 @@ impl DreamDirector {
         let mut out = DirectorTickOutput::default();
 
         let weave_secs = self.difficulty.weaving_duration_secs().max(0.4);
+        let mut timed_out_pending = Vec::new();
         for chunk in self.chunks.values_mut() {
-            if let ChunkLifecycle::Weaving { progress } = &mut chunk.lifecycle {
-                *progress = (*progress + dt / weave_secs).min(1.0);
-                if *progress >= 1.0 {
-                    chunk.lifecycle = ChunkLifecycle::Settled;
+            match &mut chunk.lifecycle {
+                ChunkLifecycle::Weaving { progress } => {
+                    *progress = (*progress + dt / weave_secs).min(1.0);
+                    if *progress >= 1.0 {
+                        chunk.lifecycle = ChunkLifecycle::Settled;
+                    }
                 }
+                ChunkLifecycle::Pending => {
+                    if self.elapsed_secs - chunk.requested_at_secs > PENDING_CHUNK_TIMEOUT_SECS {
+                        timed_out_pending.push(chunk.coord);
+                    }
+                }
+                ChunkLifecycle::Settled => {}
             }
+        }
+        for coord in timed_out_pending {
+            self.fail_chunk_generation_with_fallback(coord, "pending chunk watchdog timeout");
         }
 
         let player_chunk = ChunkCoord::from_world(player_pos[0], player_pos[1]);
+        // Prune far settled blueprints (> 12 chunks away) to keep RAM & per-frame scans bounded,
+        // retaining only their compact DoorMask in `door_memory` and always keeping origin (0,0).
+        if self.chunks.len() > 64 {
+            let door_memory = &mut self.door_memory;
+            self.chunks.retain(|&coord, chunk| {
+                if coord == ChunkCoord::new(0, 0)
+                    || !matches!(chunk.lifecycle, ChunkLifecycle::Settled)
+                    || coord.chebyshev_distance(player_chunk) <= CHUNK_MEMORY_PRUNE_RADIUS
+                {
+                    true
+                } else {
+                    if let Some(bp) = &chunk.blueprint {
+                        door_memory.insert(coord, bp.doors);
+                    }
+                    false
+                }
+            });
+        }
         let radius = self.difficulty.prefetch_radius_chunks();
         let mut candidates = Vec::new();
         for dz in -radius..=radius {
@@ -260,7 +321,6 @@ impl DreamDirector {
                     last_mutation_note: None,
                     dirty_render: true,
                     requested_at_secs: self.elapsed_secs,
-                    loop_triggered: false,
                 },
             );
             out.chunks_to_generate.push(coord);
@@ -360,11 +420,13 @@ impl DreamDirector {
         };
         self.reconcile_doors(target_coord, &mut rewritten);
 
+        let doors = rewritten.doors;
         let chunk = self.chunks.get_mut(&target_coord)?;
         chunk.blueprint = Some(rewritten);
         chunk.mutated_count = next_idx;
         chunk.last_mutation_note = Some(note.clone());
         chunk.dirty_render = true;
+        self.door_memory.insert(target_coord, doors);
 
         log_event(
             LogLevel::Info,
@@ -399,7 +461,6 @@ mod tests {
             last_mutation_note: None,
             dirty_render: true,
             requested_at_secs: 0.0,
-            loop_triggered: false,
         });
         let mut bp =
             generate_procedural_chunk(north, 123, Difficulty::Lucid, 0, Language::English, &arch);
@@ -475,7 +536,6 @@ mod tests {
                 last_mutation_note: None,
                 dirty_render: false,
                 requested_at_secs: 0.0,
-                loop_triggered: false,
             },
         );
         let target = ChunkCoord::new(2, 0);
@@ -489,7 +549,6 @@ mod tests {
                 last_mutation_note: None,
                 dirty_render: true,
                 requested_at_secs: 0.0,
-                loop_triggered: false,
             },
         );
         let mut bp =
@@ -532,7 +591,6 @@ mod tests {
                 last_mutation_note: None,
                 dirty_render: false,
                 requested_at_secs: 0.0,
-                loop_triggered: false,
             },
         );
         let mutated = director.force_backlash_mutation([0.0, 0.0], [0.0, -1.0]);

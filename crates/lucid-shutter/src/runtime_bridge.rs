@@ -10,8 +10,8 @@ use dream_core::ai::prompts::AiVerdict;
 use dream_core::ai::AiService;
 use dream_core::auth::device_flow::{poll_device_token, start_device_flow};
 use dream_core::auth::pkce::{
-    await_loopback_code, build_pkce_session, exchange_code_for_token, open_browser_url,
-    parse_callback_code, PkceSession,
+    await_loopback_code_on, bind_loopback_listener, build_pkce_session, exchange_code_for_token,
+    open_browser_url, parse_callback_code, PkceSession,
 };
 use dream_core::auth::{OAuthConfig, OAuthPreset, PlayerAiConfig};
 use dream_core::blueprint::{ChunkBlueprint, ChunkCoord};
@@ -39,10 +39,12 @@ pub enum AsyncEvent {
     },
     ScreenshotEncoded {
         run_id: u64,
+        capture_nonce: u64,
         png_base64: Option<String>,
     },
     JudgeVerdict {
         run_id: u64,
+        judge_nonce: u64,
         snapshot: CaptureTargetSnapshot,
         verdict: Result<AiVerdict, String>,
     },
@@ -92,6 +94,14 @@ impl RuntimeBridge {
         }
     }
 
+    fn abort_oauth_task(&self) {
+        if let Ok(mut guard) = self.oauth_task.lock() {
+            if let Some(prev) = guard.take() {
+                prev.abort();
+            }
+        }
+    }
+
     fn replace_oauth_task(&self, handle: JoinHandle<()>) {
         if let Ok(mut guard) = self.oauth_task.lock() {
             if let Some(prev) = guard.take() {
@@ -111,7 +121,7 @@ impl RuntimeBridge {
 
     /// Downscale & PNG-encode a captured Bevy `Image` on a background blocking thread so the render
     /// thread never hitches on mobile or desktop (and handles BGRA/RGBA format conversion safely).
-    pub fn spawn_screenshot_encode(&self, run_id: u64, img: Image) {
+    pub fn spawn_screenshot_encode(&self, run_id: u64, capture_nonce: u64, img: Image) {
         let tx = self.tx.clone();
         self.runtime.spawn_blocking(move || {
             let encoded = (|| -> Option<String> {
@@ -125,6 +135,7 @@ impl RuntimeBridge {
             })();
             let _ = tx.send(AsyncEvent::ScreenshotEncoded {
                 run_id,
+                capture_nonce,
                 png_base64: encoded,
             });
         });
@@ -187,6 +198,7 @@ impl RuntimeBridge {
     pub fn spawn_ai_judge(
         &self,
         run_id: u64,
+        judge_nonce: u64,
         cfg: PlayerAiConfig,
         snapshot: CaptureTargetSnapshot,
     ) {
@@ -199,6 +211,7 @@ impl RuntimeBridge {
                 .map_err(|e| e.to_string());
             let _ = tx.send(AsyncEvent::JudgeVerdict {
                 run_id,
+                judge_nonce,
                 snapshot,
                 verdict,
             });
@@ -304,6 +317,12 @@ impl RuntimeBridge {
     }
 
     pub fn spawn_oauth_login(&self, oauth_cfg: OAuthConfig) {
+        // Cancel any prior OAuth loopback listener and clear stale PKCE secrets first!
+        self.abort_oauth_task();
+        if let Ok(mut guard) = self.active_pkce.lock() {
+            *guard = None;
+        }
+
         let tx = self.tx.clone();
         let client = self.ai.http_client().clone();
 
@@ -368,31 +387,50 @@ impl RuntimeBridge {
             *guard = Some(session.clone());
         }
 
-        let opened = open_browser_url(&session.authorize_url);
         let port = if oauth_cfg.redirect_port == 0 {
             14555
         } else {
             oauth_cfg.redirect_port
         };
 
-        if opened {
-            let _ = tx.send(AsyncEvent::OAuthStatus(format!(
-                "Browser opened. Waiting on 127.0.0.1:{port}/callback..."
-            )));
-        } else {
-            let _ = tx.send(AsyncEvent::OAuthStatus(format!(
-                "Open URL then paste callback code: {}",
-                session.authorize_url
-            )));
-        }
-
+        // Bind loopback TCP listener INSIDE the async task BEFORE launching the browser so fast
+        // redirects never hit ERR_CONNECTION_REFUSED and cancelled sockets release cleanly!
         let handle = self.runtime.spawn(async move {
-            let expected_state = if oauth_cfg.preset == OAuthPreset::OpenRouterPkce {
+            let mut listener_res = bind_loopback_listener(port).await;
+            if listener_res.is_err() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                listener_res = bind_loopback_listener(port).await;
+            }
+            let listener = match listener_res {
+                Ok(l) => l,
+                Err(err) => {
+                    let _ = open_browser_url(&session.authorize_url);
+                    let _ = tx.send(AsyncEvent::OAuthStatus(format!(
+                        "Loopback unavailable ({err}). Open URL then paste callback code: {}",
+                        session.authorize_url
+                    )));
+                    return;
+                }
+            };
+
+            let opened = open_browser_url(&session.authorize_url);
+            if opened {
+                let _ = tx.send(AsyncEvent::OAuthStatus(format!(
+                    "Browser opened. Waiting on 127.0.0.1:{port}/callback..."
+                )));
+            } else {
+                let _ = tx.send(AsyncEvent::OAuthStatus(format!(
+                    "Open URL then paste callback code: {}",
+                    session.authorize_url
+                )));
+            }
+
+            let expected_state = if session.preset == OAuthPreset::OpenRouterPkce {
                 None
             } else {
                 Some(session.state.as_str())
             };
-            match await_loopback_code(port, expected_state, Duration::from_secs(180)).await {
+            match await_loopback_code_on(listener, expected_state, Duration::from_secs(180)).await {
                 Ok(code) => {
                     let _ = tx.send(AsyncEvent::OAuthStatus(
                         "Callback received! Exchanging PKCE code...".to_string(),
@@ -442,7 +480,7 @@ impl RuntimeBridge {
             return;
         };
 
-        let expected_state = if oauth_cfg.preset == OAuthPreset::OpenRouterPkce {
+        let expected_state = if session.preset == OAuthPreset::OpenRouterPkce {
             None
         } else {
             Some(session.state.as_str())
@@ -455,13 +493,20 @@ impl RuntimeBridge {
             }
         };
 
-        self.runtime.spawn(async move {
+        // Consume PKCE session and cancel any lingering loopback listener!
+        if let Ok(mut guard) = self.active_pkce.lock() {
+            *guard = None;
+        }
+        let mut exchange_cfg = oauth_cfg;
+        exchange_cfg.preset = session.preset;
+
+        let handle = self.runtime.spawn(async move {
             let _ = tx.send(AsyncEvent::OAuthStatus(
                 "Exchanging manual PKCE code...".to_string(),
             ));
             match exchange_code_for_token(
                 &client,
-                &oauth_cfg,
+                &exchange_cfg,
                 &code,
                 &session.code_verifier,
                 &session.redirect_uri,
@@ -481,6 +526,7 @@ impl RuntimeBridge {
                 }
             }
         });
+        self.replace_oauth_task(handle);
     }
 }
 

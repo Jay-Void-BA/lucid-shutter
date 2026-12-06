@@ -93,11 +93,12 @@ pub struct BackwardsClockHand {
     pub speed: f32,
 }
 
-/// Simple 2D XZ solid wall collider segment (doorways are left open for smooth passage).
+/// Simple 2D XZ solid wall/furniture collider segment with explicit vertical occlusion height `max_y`.
 #[derive(Component)]
 pub struct WallCollider {
     pub min: Vec2,
     pub max: Vec2,
+    pub max_y: f32,
 }
 
 struct ThemeMaterials {
@@ -308,8 +309,12 @@ impl FromWorld for ProceduralAssets {
                 };
                 let [fr, fg, fb] = theme.floor_rgb();
                 let [wr, wg, wb] = theme.wall_rgb();
+                let floor_tint = matches!(
+                    theme,
+                    RoomTheme::Stairwell | RoomTheme::OfficeLobby | RoomTheme::FogCourtyard
+                );
                 let floor = materials.add(StandardMaterial {
-                    base_color: if floor_tex.is_some() {
+                    base_color: if floor_tex.is_some() && !floor_tint {
                         Color::WHITE
                     } else {
                         Color::srgb(fr, fg, fb)
@@ -528,13 +533,13 @@ impl FromWorld for ProceduralAssets {
                 wall_seg_ew: m.add(Cuboid::new(WALL_THICK, WALL_HEIGHT, seg_len_ew)),
                 wall_lintel_ns: m.add(Cuboid::new(DOOR_WIDTH, 0.90, WALL_THICK)),
                 wall_lintel_ew: m.add(Cuboid::new(WALL_THICK, 0.90, DOOR_WIDTH)),
-                corbel_ns: m.add(Cuboid::new(0.50, 0.36, WALL_THICK + 0.06)),
-                corbel_ew: m.add(Cuboid::new(WALL_THICK + 0.06, 0.36, 0.50)),
-                // Inner-face-only inset skirting (ZERO corner or wall coplanar overlap!)
-                skirt_solid_ns: m.add(Cuboid::new(inner_ew - 0.04, 0.18, 0.03)),
-                skirt_solid_ew: m.add(Cuboid::new(0.03, 0.18, inner_ew - 0.04)),
-                skirt_seg_ns: m.add(Cuboid::new(seg_len_ew - 0.02, 0.18, 0.03)),
-                skirt_seg_ew: m.add(Cuboid::new(0.03, 0.18, seg_len_ew - 0.02)),
+                corbel_ns: m.add(Cuboid::new(0.50, 0.36, WALL_THICK + 0.03)),
+                corbel_ew: m.add(Cuboid::new(WALL_THICK + 0.03, 0.36, 0.50)),
+                // Inset EW skirts strictly inside NS skirt inner faces -> ZERO corner Z-fighting!
+                skirt_solid_ns: m.add(Cuboid::new(inner_ew - 0.008, 0.18, 0.03)),
+                skirt_solid_ew: m.add(Cuboid::new(0.03, 0.18, inner_ew - 0.072)),
+                skirt_seg_ns: m.add(Cuboid::new(seg_len_ew - 0.004, 0.18, 0.03)),
+                skirt_seg_ew: m.add(Cuboid::new(0.03, 0.18, seg_len_ew - 0.036)),
                 void_pylon: m.add(Cuboid::new(0.22, 3.6, 0.22)),
                 void_bar: m.add(Cuboid::new(CHUNK_SIZE - 0.5, 0.08, 0.14)),
                 weaving_trim: m.add(Cuboid::new(0.12, WALL_HEIGHT, 0.12)),
@@ -884,16 +889,16 @@ pub fn sync_dream_chunks(
     assets: Res<ProceduralAssets>,
     existing_roots: Query<(Entity, &ChunkRoot)>,
 ) {
-    if *state.get() == GameState::Bedroom {
+    // Skip chunk streaming during Awakening (prevents same-frame respawn into Bedroom/Title!) & Bedroom.
+    if matches!(*state.get(), GameState::Bedroom | GameState::Awakening) {
         return;
     }
 
     let center = session.current_chunk;
-    let allow_cull = *state.get() != GameState::Awakening;
 
     let mut spawned: HashMap<ChunkCoord, Entity> = HashMap::new();
     for (entity, root) in &existing_roots {
-        if allow_cull && root.coord.chebyshev_distance(center) > CHUNK_CULL_RADIUS {
+        if root.coord.chebyshev_distance(center) > CHUNK_CULL_RADIUS {
             commands.entity(entity).despawn_recursive();
         } else {
             spawned.insert(root.coord, entity);
@@ -1093,6 +1098,7 @@ fn spawn_blueprint_chunk(
                 WallCollider {
                     min: Vec2::new(cx - 1.6, cz + 0.46),
                     max: Vec2::new(cx + 1.6, cz + 0.74),
+                    max_y: WALL_HEIGHT,
                 },
             ));
             parent.spawn((
@@ -1104,8 +1110,8 @@ fn spawn_blueprint_chunk(
                 parent.spawn((
                     Mesh3d(assets.meshes.troffer_box.clone()),
                     MeshMaterial3d(assets.warm_troffer_mat.clone()),
-                    // 3.5cm clearance below ceiling slab -> ZERO Z-fighting!
-                    Transform::from_xyz(x_off, WALL_HEIGHT - 0.06, -1.6),
+                    // Strictly below BreathingInterior ceiling low bound (3.75m) -> ZERO clipping!
+                    Transform::from_xyz(x_off, WALL_HEIGHT - 0.14, -1.6),
                 ));
             }
         }
@@ -1126,9 +1132,10 @@ fn spawn_blueprint_chunk(
             }
         }
 
-        // Ceiling slab (interior breathing bobs ceiling subtly without tearing outer wall seams!)
+        // Ceiling slab: bottom sits at WALL_HEIGHT-0.05 (3.80m) so +-0.05m breathing stays strictly
+        // within [3.75, 3.85] -> ZERO skybox gaps above outer walls and ZERO troffer clipping!
         if bp.theme != RoomTheme::FogCourtyard {
-            let ceil_base_y = WALL_HEIGHT + 0.10;
+            let ceil_base_y = WALL_HEIGHT + 0.05;
             let mut ceil_ent = parent.spawn((
                 Mesh3d(assets.meshes.ceiling_slab.clone()),
                 MeshMaterial3d(ceiling_mat),
@@ -1271,6 +1278,7 @@ fn spawn_cardinal_wall(
                 ent.insert(WallCollider {
                     min: Vec2::new(wx - sz.x * 0.5, wz - sz.y * 0.5),
                     max: Vec2::new(wx + sz.x * 0.5, wz + sz.y * 0.5),
+                    max_y: WALL_HEIGHT,
                 });
             }
         };
@@ -1308,7 +1316,8 @@ fn spawn_cardinal_wall(
                     None,
                 );
                 if let Some(sk) = &skirt_mat {
-                    for sx in [-seg_off_ew, seg_off_ew] {
+                    let skirt_seg_ns_off = DOOR_WIDTH * 0.5 + (seg_len_ew - 0.004) * 0.5;
+                    for sx in [-skirt_seg_ns_off, skirt_seg_ns_off] {
                         parent.spawn((
                             Mesh3d(assets.meshes.skirt_seg_ns.clone()),
                             MeshMaterial3d(sk.clone()),
@@ -1317,11 +1326,17 @@ fn spawn_cardinal_wall(
                     }
                 }
                 if arched_pool_header {
+                    // Inset 1.5cm inward so corbels stay strictly within [-half, +half] chunk bounds!
+                    let corbel_z = if side == 0 {
+                        -half + (WALL_THICK + 0.03) * 0.5
+                    } else {
+                        half - (WALL_THICK + 0.03) * 0.5
+                    };
                     for sx in [-1.45, 1.45] {
                         spawn_box(
                             parent,
                             assets.meshes.corbel_ns.clone(),
-                            Vec3::new(sx, WALL_HEIGHT - 1.08, z),
+                            Vec3::new(sx, WALL_HEIGHT - 1.08, corbel_z),
                             None,
                         );
                     }
@@ -1374,7 +1389,8 @@ fn spawn_cardinal_wall(
                     None,
                 );
                 if let Some(sk) = &skirt_mat {
-                    for sz in [-seg_off_ew, seg_off_ew] {
+                    let skirt_seg_ew_off = DOOR_WIDTH * 0.5 + (seg_len_ew - 0.036) * 0.5;
+                    for sz in [-skirt_seg_ew_off, skirt_seg_ew_off] {
                         parent.spawn((
                             Mesh3d(assets.meshes.skirt_seg_ew.clone()),
                             MeshMaterial3d(sk.clone()),
@@ -1383,11 +1399,16 @@ fn spawn_cardinal_wall(
                     }
                 }
                 if arched_pool_header {
+                    let corbel_x = if side == 2 {
+                        half - (WALL_THICK + 0.03) * 0.5
+                    } else {
+                        -half + (WALL_THICK + 0.03) * 0.5
+                    };
                     for sz in [-1.45, 1.45] {
                         spawn_box(
                             parent,
                             assets.meshes.corbel_ew.clone(),
-                            Vec3::new(x, WALL_HEIGHT - 1.08, sz),
+                            Vec3::new(corbel_x, WALL_HEIGHT - 1.08, sz),
                             None,
                         );
                     }
@@ -1532,14 +1553,29 @@ fn spawn_prop_geometry(
                 Transform::from_xyz(0.0, WALL_HEIGHT * 0.5, 0.0),
             ));
             if prop.anomaly == AnomalyKind::InvertedShadow && !is_weaving {
-                let dir_to_light = Vec2::new(-pos.x, -pos.z).normalize_or(Vec2::X);
-                let yaw = dir_to_light.x.atan2(dir_to_light.y);
+                // Rotate chunk-space vector toward center light into local prop space by `-prop.rot_y`.
+                let world_dir = Vec2::new(-pos.x, -pos.z).normalize_or(Vec2::X);
+                let cos_r = prop.rot_y.cos();
+                let sin_r = prop.rot_y.sin();
+                let local_dir = Vec2::new(
+                    world_dir.x * cos_r - world_dir.y * sin_r,
+                    world_dir.x * sin_r + world_dir.y * cos_r,
+                )
+                .normalize_or(Vec2::X);
+                let yaw = local_dir.x.atan2(local_dir.y);
+                let (offset_len, z_scale) = if theme == RoomTheme::Poolroom {
+                    // Keep Poolroom inverted shadow strictly on the dry tile apron clear of coping/water!
+                    (0.58, 0.44)
+                } else {
+                    (1.3, 1.0)
+                };
                 p.spawn((
                     Mesh3d(assets.meshes.inverted_shadow.clone()),
                     MeshMaterial3d(assets.shadow_mat.clone()),
                     // 3cm off floor -> ZERO Z-fighting!
-                    Transform::from_xyz(dir_to_light.x * 1.3, 0.03, dir_to_light.y * 1.3)
-                        .with_rotation(Quat::from_rotation_y(yaw)),
+                    Transform::from_xyz(local_dir.x * offset_len, 0.03, local_dir.y * offset_len)
+                        .with_rotation(Quat::from_rotation_y(yaw))
+                        .with_scale(Vec3::new(1.0, 1.0, z_scale)),
                 ));
             }
         }
@@ -1814,7 +1850,7 @@ pub fn animate_dream_world(
 
     for (interior, mut tf) in &mut transforms.p5() {
         let wave = (t * 0.95 + interior.phase).sin();
-        tf.translation.y = interior.base_y + wave * 0.14;
+        tf.translation.y = interior.base_y + wave * 0.05;
     }
 
     if *state.get() == GameState::Awakening {
@@ -1830,5 +1866,21 @@ pub fn animate_dream_world(
                 tf.translation.y += dt * (1.2 + wave * 0.4);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn procedural_mipmapped_textures_have_exact_wgpu_byte_lengths() {
+        let img256 = make_repeating_image(256, vec![128u8; 256 * 256 * 4]);
+        assert_eq!(img256.texture_descriptor.mip_level_count, 9);
+        assert_eq!(img256.data.len(), 349_524);
+
+        let img128 = make_repeating_image(128, vec![64u8; 128 * 128 * 4]);
+        assert_eq!(img128.texture_descriptor.mip_level_count, 8);
+        assert_eq!(img128.data.len(), 87_380);
     }
 }

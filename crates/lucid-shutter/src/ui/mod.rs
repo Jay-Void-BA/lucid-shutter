@@ -2,11 +2,12 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
-use bevy::window::{Ime, PrimaryWindow};
+use bevy::window::{CursorGrabMode, Ime, PrimaryWindow};
 use dream_core::auth::{
     save_player_config, save_subject_archive, AiBackendKind, AuthMethod, PlayerAiConfig,
 };
 use dream_core::blueprint::ChunkCoord;
+use dream_core::director::ChunkLifecycle;
 use dream_core::flaw::FlawCategory;
 use dream_core::logging::{log_event, redact_secret, LogLevel, MaintenanceLogger};
 use dream_core::narrative::{act_title, quick_rebuttals, EndingKind, Language, SubjectArchive};
@@ -17,7 +18,7 @@ use crate::app_state::{
     SettingsTab, ToastNotice, TouchControls, TouchZoneKind,
 };
 use crate::audio::ProceduralSfx;
-use crate::camera_tool::submit_pending_capture;
+use crate::camera_tool::{prop_kind_localized, submit_pending_capture};
 use crate::font::UiFont;
 use crate::player::{reset_player_transform, MainCamera, PlayerRig, TouchZoneMarker};
 use crate::runtime_bridge::RuntimeBridge;
@@ -140,7 +141,13 @@ pub struct IntercomBannerRoot;
 pub struct ViewfinderRoot;
 
 #[derive(Component)]
+pub struct ViewfinderReticleRoot;
+
+#[derive(Component)]
 pub struct CrosshairRoot;
+
+#[derive(Component)]
+pub struct ToastBannerRoot;
 
 #[derive(Component)]
 pub struct ShutterFlashOverlay;
@@ -206,6 +213,7 @@ fn shifted_virtual_key(ch: char) -> char {
         '=' => '[',
         '&' => ']',
         '%' => '{',
+        ';' => '}',
         _ => ch,
     }
 }
@@ -364,25 +372,28 @@ pub fn sync_responsive_ui_scale(
 }
 
 /// Trigger OS IME (desktop Pinyin + iOS/Android soft keyboard) cleanly when a text field focuses
-/// or is re-tapped (`ime_request_nonce`), and synchronize Android `GameTextInput` state!
+/// or is re-tapped (`ime_request_nonce`), hiding native IME whenever the built-in `[KB]` opens!
 pub fn sync_mobile_ime(
     mut session: ResMut<GameSession>,
     mut cam_state: ResMut<LucidCameraState>,
     mut comms: ResMut<CommsOverlayState>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
+    let kb_toggled = session.show_virtual_kb != session.prev_show_virtual_kb;
     let focus_changed = session.active_field != session.prev_active_field
-        || session.ime_request_nonce != session.prev_ime_nonce;
+        || session.ime_request_nonce != session.prev_ime_nonce
+        || kb_toggled;
+    let want_os_ime = session.active_field.is_some() && !session.show_virtual_kb;
 
     if focus_changed {
         session.prev_active_field = session.active_field;
         session.prev_ime_nonce = session.ime_request_nonce;
+        session.prev_show_virtual_kb = session.show_virtual_kb;
         session.ime_preedit.clear();
-        let active = session.active_field.is_some();
 
         if let Ok(mut win) = windows.get_single_mut() {
-            win.ime_enabled = active;
-            if active {
+            win.ime_enabled = want_os_ime;
+            if want_os_ime {
                 win.ime_position = Vec2::new(win.width() * 0.5, win.height() * 0.45);
             }
         }
@@ -390,18 +401,21 @@ pub fn sync_mobile_ime(
         #[cfg(target_os = "android")]
         {
             if let Some(app) = bevy::window::ANDROID_APP.get() {
-                if let Some(field) = session.active_field {
-                    let cur_text =
-                        active_field_mut(&mut session, &mut cam_state, &mut comms, field).clone();
-                    let mut st = app.text_input_state();
-                    let end = cur_text.len();
-                    st.text = cur_text.clone();
-                    st.selection.start = end;
-                    st.selection.end = end;
-                    st.compose_region = None;
-                    app.set_text_input_state(st);
-                    session.android_ime_prev_text = cur_text;
-                    app.show_soft_input(false);
+                if want_os_ime {
+                    if let Some(field) = session.active_field {
+                        let cur_text =
+                            active_field_mut(&mut session, &mut cam_state, &mut comms, field)
+                                .clone();
+                        let mut st = app.text_input_state();
+                        let end = cur_text.len();
+                        st.text = cur_text.clone();
+                        st.selection.start = end;
+                        st.selection.end = end;
+                        st.compose_region = None;
+                        app.set_text_input_state(st);
+                        session.android_ime_prev_text = cur_text;
+                        app.show_soft_input(false);
+                    }
                 } else {
                     session.android_ime_prev_text.clear();
                     app.hide_soft_input(false);
@@ -410,32 +424,46 @@ pub fn sync_mobile_ime(
         }
     }
 
-    // Two-way sync with Android GameActivity GameTextInput buffer (makes Gboard/Pinyin work cleanly!)
+    // Two-way sync with Android GameActivity GameTextInput buffer (only while native IME owns input!)
     #[cfg(target_os = "android")]
     {
-        if let (Some(field), Some(app)) = (session.active_field, bevy::window::ANDROID_APP.get()) {
-            let st = app.text_input_state();
-            if st.text != session.android_ime_prev_text {
-                let sanitized: String = st
-                    .text
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(300)
-                    .collect();
-                *active_field_mut(&mut session, &mut cam_state, &mut comms, field) =
-                    sanitized.clone();
-                session.android_ime_prev_text = st.text;
-            } else {
-                let cur = active_field_mut(&mut session, &mut cam_state, &mut comms, field).clone();
-                if cur != session.android_ime_prev_text {
-                    let mut updated = st;
-                    let end = cur.len();
-                    updated.text = cur.clone();
-                    updated.selection.start = end;
-                    updated.selection.end = end;
-                    updated.compose_region = None;
-                    app.set_text_input_state(updated);
-                    session.android_ime_prev_text = cur;
+        if want_os_ime {
+            if let (Some(field), Some(app)) =
+                (session.active_field, bevy::window::ANDROID_APP.get())
+            {
+                let st = app.text_input_state();
+                if st.text != session.android_ime_prev_text {
+                    let sanitized: String = st
+                        .text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(300)
+                        .collect();
+                    *active_field_mut(&mut session, &mut cam_state, &mut comms, field) =
+                        sanitized.clone();
+                    if sanitized != st.text {
+                        let mut cleaned = st;
+                        let end = sanitized.len();
+                        cleaned.text = sanitized.clone();
+                        cleaned.selection.start = end;
+                        cleaned.selection.end = end;
+                        cleaned.compose_region = None;
+                        app.set_text_input_state(cleaned);
+                    }
+                    session.android_ime_prev_text = sanitized;
+                } else {
+                    let cur =
+                        active_field_mut(&mut session, &mut cam_state, &mut comms, field).clone();
+                    if cur != session.android_ime_prev_text {
+                        let mut updated = st;
+                        let end = cur.len();
+                        updated.text = cur.clone();
+                        updated.selection.start = end;
+                        updated.selection.end = end;
+                        updated.compose_region = None;
+                        app.set_text_input_state(updated);
+                        session.android_ime_prev_text = cur;
+                    }
                 }
             }
         }
@@ -466,6 +494,7 @@ pub fn setup_persistent_overlays(
                 width: Val::Px(540.0),
                 max_width: Val::Percent(92.0),
                 max_height: Val::Percent(76.0),
+                overflow: Overflow::clip(),
                 padding: UiRect::all(Val::Px(12.0)),
                 flex_direction: FlexDirection::Column,
                 display: Display::None,
@@ -683,7 +712,7 @@ pub fn setup_persistent_overlays(
             GlobalZIndex(95),
         ))
         .with_children(|kb| {
-            let rows = ["1234567890-_", "qwertyuiop:/", "asdfghjkl.@?", "zxcvbnm=&%"];
+            let rows = ["1234567890-_", "qwertyuiop:/", "asdfghjkl.@?", "zxcvbnm=&%;"];
             for row_chars in rows {
                 kb.spawn(Node {
                     flex_direction: FlexDirection::Row,
@@ -1027,24 +1056,26 @@ fn build_settings_ui(commands: &mut Commands, font: &UiFont, session: &GameSessi
                         ..default()
                     })
                     .with_children(|left| {
-                        spawn_btn(
-                            left,
-                            font,
-                            "KB",
-                            UiAction::ToggleVirtualKb,
-                            Color::srgb(0.18, 0.28, 0.38),
-                            13.0,
-                            None,
-                        );
-                        spawn_btn(
-                            left,
-                            font,
-                            tr(lang, "清空当前框", "CLEAR FIELD"),
-                            UiAction::ClearFocusedField,
-                            Color::srgb(0.28, 0.20, 0.22),
-                            13.0,
-                            None,
-                        );
+                        if tab == SettingsTab::AiAndAuth {
+                            spawn_btn(
+                                left,
+                                font,
+                                "KB",
+                                UiAction::ToggleVirtualKb,
+                                Color::srgb(0.18, 0.28, 0.38),
+                                13.0,
+                                None,
+                            );
+                            spawn_btn(
+                                left,
+                                font,
+                                tr(lang, "清空当前框", "CLEAR FIELD"),
+                                UiAction::ClearFocusedField,
+                                Color::srgb(0.28, 0.20, 0.22),
+                                13.0,
+                                None,
+                            );
+                        }
                     });
                     row.spawn(Node {
                         flex_direction: FlexDirection::Row,
@@ -1615,13 +1646,38 @@ fn spawn_shared_hud(
                 ));
             });
 
-            // Lucid Camera Viewfinder overlay (only when camera raised; clear of intercom & toast!)
+            // Pixel-exact 50% screen-center camera reticle (independent of Viewfinder flex layout!)
+            root.spawn((
+                ViewfinderReticleRoot,
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    display: Display::None,
+                    ..default()
+                },
+            ))
+            .with_children(|ret| {
+                ret.spawn((
+                    Node {
+                        width: Val::Px(34.0),
+                        height: Val::Px(34.0),
+                        border: UiRect::all(Val::Px(1.5)),
+                        ..default()
+                    },
+                    BorderColor(Color::srgba(0.75, 1.0, 1.0, 0.85)),
+                ));
+            });
+
+            // Lucid Camera Viewfinder overlay (clear of multi-line intercom & bottom toast!)
             root.spawn((
                 ViewfinderRoot,
                 Node {
                     position_type: PositionType::Absolute,
                     left: Val::Percent(20.0),
-                    top: Val::Px(124.0),
+                    top: Val::Px(148.0),
                     bottom: Val::Px(66.0),
                     width: Val::Percent(60.0),
                     border: UiRect::all(Val::Px(2.0)),
@@ -1644,15 +1700,6 @@ fn spawn_shared_hud(
                     )),
                     font.style(12.5),
                     TextColor(Color::srgb(0.55, 0.96, 1.0)),
-                ));
-                vf.spawn((
-                    Node {
-                        width: Val::Px(34.0),
-                        height: Val::Px(34.0),
-                        border: UiRect::all(Val::Px(1.5)),
-                        ..default()
-                    },
-                    BorderColor(Color::srgba(0.75, 1.0, 1.0, 0.85)),
                 ));
                 vf.spawn((
                     Node {
@@ -1679,8 +1726,9 @@ fn spawn_shared_hud(
                 });
             });
 
-            // Bottom center toast banner
+            // Bottom center toast banner (hidden when timer == 0 or capturing clean screenshot!)
             root.spawn((
+                ToastBannerRoot,
                 Node {
                     position_type: PositionType::Absolute,
                     bottom: Val::Px(safe_bottom - 8.0),
@@ -1688,6 +1736,7 @@ fn spawn_shared_hud(
                     width: Val::Percent(56.0),
                     justify_content: JustifyContent::Center,
                     padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                    display: Display::None,
                     ..default()
                 },
                 BackgroundColor(Color::srgba(0.04, 0.06, 0.09, 0.62)),
@@ -2003,14 +2052,18 @@ pub fn spawn_judging_modal(
         .pending_capture
         .as_ref()
         .map(|s| {
-            let kind = s.prop_kind.map(|k| k.label()).unwrap_or(tr(
-                lang,
-                "梦境未编织边界",
-                "Dream Frontier / Terrain",
-            ));
+            let kind = s
+                .prop_kind
+                .map(|k| prop_kind_localized(k, lang))
+                .unwrap_or(tr(lang, "梦境未编织边界", "Dream Frontier / Terrain"));
+            let state_label = match s.chunk_state {
+                ChunkLifecycle::Pending => tr(lang, "未编织虚空", "Pending"),
+                ChunkLifecycle::Weaving { .. } => tr(lang, "正在编织", "Weaving"),
+                ChunkLifecycle::Settled => tr(lang, "已固化", "Settled"),
+            };
             match &s.prop_text {
                 Some(t) => format!("{kind} — \"{t}\""),
-                None => format!("{kind} ({:?})", s.chunk_state),
+                None => format!("{kind} ({state_label})"),
             }
         })
         .unwrap_or_else(|| tr(lang, "已拍摄画面", "Captured frame").to_string());
@@ -2478,7 +2531,7 @@ fn default_field_for_context(
         return Some(ActiveTextField::TalkBackInput);
     }
     match state {
-        GameState::Settings => {
+        GameState::Settings if session.settings_tab == SettingsTab::AiAndAuth => {
             if session.editing_config().auth_method == AuthMethod::ApiKey {
                 Some(ActiveTextField::ApiKey)
             } else {
@@ -2486,7 +2539,14 @@ fn default_field_for_context(
             }
         }
         GameState::Judging => Some(ActiveTextField::JudgeReason),
-        GameState::Awakening => Some(ActiveTextField::EndingNoteInput),
+        GameState::Awakening
+            if matches!(
+                session.progress.ending,
+                Some(EndingKind::FacilityTakeover | EndingKind::DeepAssimilation)
+            ) =>
+        {
+            Some(ActiveTextField::EndingNoteInput)
+        }
         _ => None,
     }
 }
@@ -2512,6 +2572,7 @@ pub fn handle_ui_keyboard_and_ime(
     (sfx, bridge): (Res<ProceduralSfx>, Res<RuntimeBridge>),
     rig_q: Query<(&PlayerRig, &Transform)>,
     mut cam_fog_q: Query<&mut DistanceFog, With<MainCamera>>,
+    dream_entities: Query<Entity, With<DreamWorldEntity>>,
 ) {
     // Handle multi-touch top-bar taps cleanly!
     if touch.pending_log_tap {
@@ -2531,9 +2592,12 @@ pub fn handle_ui_keyboard_and_ime(
     if touch.pending_menu_tap {
         touch.pending_menu_tap = false;
         return_to_title_cleanly(
+            &mut commands,
+            &dream_entities,
             &mut session,
             &mut cam_state,
             &mut comms,
+            &mut touch,
             &mut next_state,
             &mut cam_fog_q,
         );
@@ -2543,8 +2607,8 @@ pub fn handle_ui_keyboard_and_ime(
         log_panel.visible = !log_panel.visible;
     }
 
-    // `T` opens/closes A.R.I.A. Intercom talk-back while playing (when not already typing).
-    if *state.get() == GameState::Playing
+    // `T` opens/closes A.R.I.A. Intercom talk-back in Playing & Bedroom (when not already typing).
+    if matches!(*state.get(), GameState::Playing | GameState::Bedroom)
         && session.active_field.is_none()
         && keys.just_pressed(KeyCode::KeyT)
     {
@@ -2557,6 +2621,15 @@ pub fn handle_ui_keyboard_and_ime(
         return;
     }
 
+    // Allow Escape to close Comms overlay even after active_field was blurred (e.g. via [KB] DONE).
+    if comms.open && session.active_field.is_none() && keys.just_pressed(KeyCode::Escape) {
+        comms.open = false;
+        session.show_virtual_kb = false;
+        kb_events.clear();
+        ime_events.clear();
+        return;
+    }
+
     let Some(field) = session.active_field else {
         kb_events.clear();
         ime_events.clear();
@@ -2564,6 +2637,7 @@ pub fn handle_ui_keyboard_and_ime(
     };
 
     // 1) Process OS IME events (Chinese Pinyin on Desktop + Android/iOS soft keyboards!)
+    let had_preedit = !session.ime_preedit.is_empty();
     let mut ime_committed_this_frame = false;
     for ime in ime_events.read() {
         match ime {
@@ -2571,19 +2645,35 @@ pub fn handle_ui_keyboard_and_ime(
                 session.ime_preedit.clear();
                 ime_committed_this_frame = true;
                 let target = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
-                if target.len() + value.len() < 320 {
+                if target.chars().count() + value.chars().count() <= 300 {
                     target.push_str(value);
                 }
             }
             Ime::Preedit { value, .. } => {
                 session.ime_preedit = value.clone();
             }
+            Ime::Disabled { .. } => {
+                session.ime_preedit.clear();
+            }
             _ => {}
         }
     }
 
-    // 2) Process direct hardware/soft Key events (suppress duplicate chars during active IME!)
-    let suppress_text_keys = ime_committed_this_frame || !session.ime_preedit.is_empty();
+    // 2) Process direct hardware/soft Key events (suppress duplicates during active IME, OS
+    //    modifier shortcuts like Cmd+V/Ctrl+C, or when Android GameTextInput owns text editing!)
+    let has_shortcut_mod = keys.any_pressed([
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+    ]);
+    let android_ime_owns_keys = cfg!(target_os = "android") && !session.show_virtual_kb;
+    let suppress_text_keys = ime_committed_this_frame
+        || !session.ime_preedit.is_empty()
+        || has_shortcut_mod
+        || android_ime_owns_keys;
     for ev in kb_events.read() {
         if ev.state != ButtonState::Pressed {
             continue;
@@ -2592,18 +2682,20 @@ pub fn handle_ui_keyboard_and_ime(
             Key::Character(s) if !suppress_text_keys => {
                 if !s.chars().any(|c| c.is_control()) {
                     let target = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
-                    if target.len() < 300 {
+                    if target.chars().count() + s.chars().count() <= 300 {
                         target.push_str(s);
                     }
                 }
             }
             Key::Space if !suppress_text_keys => {
                 let target = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
-                if target.len() < 300 {
+                if target.chars().count() < 300 {
                     target.push(' ');
                 }
             }
-            Key::Backspace if session.ime_preedit.is_empty() => {
+            Key::Backspace
+                if !had_preedit && session.ime_preedit.is_empty() && !android_ime_owns_keys =>
+            {
                 let target = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
                 target.pop();
             }
@@ -2654,15 +2746,12 @@ pub fn handle_ui_keyboard_and_ime(
     }
 }
 
-fn return_to_title_cleanly(
+fn reset_session_overlays_and_camera(
     session: &mut GameSession,
     cam_state: &mut LucidCameraState,
     comms: &mut CommsOverlayState,
-    next_state: &mut NextState<GameState>,
-    cam_fog_q: &mut Query<&mut DistanceFog, With<MainCamera>>,
+    touch: &mut TouchControls,
 ) {
-    session.run_id = session.run_id.wrapping_add(1);
-    session.draft_config = None;
     session.active_field = None;
     session.show_virtual_kb = false;
     session.virtual_kb_shift = false;
@@ -2672,8 +2761,34 @@ fn return_to_title_cleanly(
     cam_state.pending_capture = None;
     cam_state.awaiting_ai_judge = false;
     cam_state.waiting_for_clean_screenshot = false;
+    cam_state.screenshot_wait_timer = 0.0;
+    cam_state.capture_nonce = cam_state.capture_nonce.wrapping_add(1);
+    cam_state.judge_nonce = cam_state.judge_nonce.wrapping_add(1);
+    touch.active_fingers.clear();
+    touch.move_axis = Vec2::ZERO;
+    touch.joystick_visual_offset = Vec2::ZERO;
+    touch.sprint_toggled = false;
+    touch.joystick_auto_sprint = false;
+    touch.pending_shutter_tap = false;
+}
 
-    // Ensure Title screen always displays the serene origin Poolroom backdrop (even after Bedroom!)
+#[allow(clippy::too_many_arguments)]
+fn return_to_title_cleanly(
+    commands: &mut Commands,
+    dream_entities: &Query<Entity, With<DreamWorldEntity>>,
+    session: &mut GameSession,
+    cam_state: &mut LucidCameraState,
+    comms: &mut CommsOverlayState,
+    touch: &mut TouchControls,
+    next_state: &mut NextState<GameState>,
+    cam_fog_q: &mut Query<&mut DistanceFog, With<MainCamera>>,
+) {
+    session.run_id = session.run_id.wrapping_add(1);
+    session.draft_config = None;
+    reset_session_overlays_and_camera(session, cam_state, comms, touch);
+
+    // Clear all dream chunks (including tilted/shrunk Awakening rooms) so Title backdrop respawns upright!
+    clear_dream_world_entities(commands, dream_entities);
     session.current_chunk = ChunkCoord::new(0, 0);
     if let Some(origin) = session.director.chunks.get_mut(&ChunkCoord::new(0, 0)) {
         origin.dirty_render = true;
@@ -2686,17 +2801,18 @@ fn return_to_title_cleanly(
 }
 
 /// Process all button interactions across every screen & overlay.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn handle_ui_buttons(
     mut commands: Commands,
-    (font, state, touch): (Res<UiFont>, Res<State<GameState>>, Res<TouchControls>),
+    (font, state): (Res<UiFont>, Res<State<GameState>>),
     mut next_state: ResMut<NextState<GameState>>,
     mut session: ResMut<GameSession>,
-    (mut cam_state, mut comms, mut log_panel, mut toast): (
+    (mut cam_state, mut comms, mut log_panel, mut toast, mut touch): (
         ResMut<LucidCameraState>,
         ResMut<CommsOverlayState>,
         ResMut<LogPanelState>,
         ResMut<ToastNotice>,
+        ResMut<TouchControls>,
     ),
     (mut sfx, bridge): (ResMut<ProceduralSfx>, Res<RuntimeBridge>),
     interactions: Query<(&Interaction, &UiAction), Changed<Interaction>>,
@@ -2704,9 +2820,13 @@ pub fn handle_ui_buttons(
     mut rig_q: Query<(&mut PlayerRig, &mut Transform)>,
     scoped_roots_q: Query<Entity, With<StateScoped<GameState>>>,
     mut cam_fog_q: Query<&mut DistanceFog, With<MainCamera>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     let mut rebuild_current_screen = false;
     let in_settings = *state.get() == GameState::Settings;
+    let cursor_grabbed = windows
+        .get_single()
+        .is_ok_and(|w| w.cursor_options.grab_mode != CursorGrabMode::None);
 
     for (interaction, action) in &interactions {
         if *interaction != Interaction::Pressed {
@@ -2717,14 +2837,12 @@ pub fn handle_ui_buttons(
                 clear_dream_world_entities(&mut commands, &dream_entities);
                 session.draft_config = None;
                 session.start_fresh_dream();
-                cam_state.raised = false;
-                cam_state.pending_capture = None;
-                cam_state.awaiting_ai_judge = false;
-                cam_state.waiting_for_clean_screenshot = false;
-                comms.open = false;
-                comms.awaiting_reply = false;
-                session.active_field = None;
-                session.show_virtual_kb = false;
+                reset_session_overlays_and_camera(
+                    &mut session,
+                    &mut cam_state,
+                    &mut comms,
+                    &mut touch,
+                );
                 reset_player_transform(&mut rig_q, Vec3::new(0.0, 1.68, 2.2), 0.0);
                 if let Ok(mut fog) = cam_fog_q.get_single_mut() {
                     fog.color = Color::srgba(0.84, 0.88, 0.90, 1.0);
@@ -2864,18 +2982,8 @@ pub fn handle_ui_buttons(
                     (cfg.mouse_sensitivity + dir as f32 * 0.0005).clamp(0.0008, 0.008);
             }
             UiAction::ResetArchive => {
-                let zh = session.editing_config().language == Language::Chinese;
                 session.archive = SubjectArchive::default();
                 let _ = save_subject_archive(&session.archive);
-                toast.show(
-                    if zh {
-                        "受试者归档已重置为 #042"
-                    } else {
-                        "Subject Archive reset to #042"
-                    },
-                    Color::srgb(0.6, 0.9, 1.0),
-                    3.0,
-                );
             }
             UiAction::FocusField(field) => {
                 session.focus_field(field);
@@ -2906,7 +3014,7 @@ pub fn handle_ui_buttons(
                 };
                 if let Some(field) = session.active_field {
                     let s = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
-                    if s.len() < 300 {
+                    if s.chars().count() < 300 {
                         s.push(actual);
                     }
                 }
@@ -2960,9 +3068,12 @@ pub fn handle_ui_buttons(
             }
             UiAction::BackToTitle => {
                 return_to_title_cleanly(
+                    &mut commands,
+                    &dream_entities,
                     &mut session,
                     &mut cam_state,
                     &mut comms,
+                    &mut touch,
                     &mut next_state,
                     &mut cam_fog_q,
                 );
@@ -2986,7 +3097,7 @@ pub fn handle_ui_buttons(
                 }
             }
             UiAction::HudToggleComms => {
-                if touch.hud_touch_debounce <= 0.0 {
+                if !cursor_grabbed && touch.hud_touch_debounce <= 0.0 {
                     comms.open = !comms.open;
                     if comms.open {
                         session.focus_field(ActiveTextField::TalkBackInput);
@@ -2997,16 +3108,19 @@ pub fn handle_ui_buttons(
                 }
             }
             UiAction::HudToggleLog => {
-                if touch.hud_touch_debounce <= 0.0 {
+                if !cursor_grabbed && touch.hud_touch_debounce <= 0.0 {
                     log_panel.visible = !log_panel.visible;
                 }
             }
             UiAction::HudBackToTitle => {
-                if touch.hud_touch_debounce <= 0.0 {
+                if !cursor_grabbed && touch.hud_touch_debounce <= 0.0 {
                     return_to_title_cleanly(
+                        &mut commands,
+                        &dream_entities,
                         &mut session,
                         &mut cam_state,
                         &mut comms,
+                        &mut touch,
                         &mut next_state,
                         &mut cam_fog_q,
                     );
@@ -3053,15 +3167,20 @@ pub fn handle_ui_buttons(
             UiAction::CancelJudge => {
                 session.active_field = None;
                 session.show_virtual_kb = false;
+                session.virtual_kb_shift = false;
                 cam_state.pending_capture = None;
                 cam_state.awaiting_ai_judge = false;
+                cam_state.judge_nonce = cam_state.judge_nonce.wrapping_add(1);
                 next_state.set(GameState::Playing);
             }
             UiAction::EnterBedroom => {
                 clear_dream_world_entities(&mut commands, &dream_entities);
-                session.active_field = None;
-                session.show_virtual_kb = false;
-                cam_state.raised = false;
+                reset_session_overlays_and_camera(
+                    &mut session,
+                    &mut cam_state,
+                    &mut comms,
+                    &mut touch,
+                );
                 next_state.set(GameState::Bedroom);
             }
             UiAction::CommitArchiveAndRestart => {
@@ -3075,9 +3194,12 @@ pub fn handle_ui_buttons(
                 let _ = save_subject_archive(&session.archive);
                 clear_dream_world_entities(&mut commands, &dream_entities);
                 session.start_fresh_dream();
-                session.active_field = None;
-                session.show_virtual_kb = false;
-                cam_state.raised = false;
+                reset_session_overlays_and_camera(
+                    &mut session,
+                    &mut cam_state,
+                    &mut comms,
+                    &mut touch,
+                );
                 reset_player_transform(&mut rig_q, Vec3::new(0.0, 1.68, 2.2), 0.0);
                 if let Ok(mut fog) = cam_fog_q.get_single_mut() {
                     fog.color = Color::srgba(0.84, 0.88, 0.90, 1.0);
@@ -3092,9 +3214,12 @@ pub fn handle_ui_buttons(
                 session.archive.record_subject(subj, note, "ADMIN_OVERRIDE");
                 let _ = save_subject_archive(&session.archive);
                 clear_dream_world_entities(&mut commands, &dream_entities);
-                session.active_field = None;
-                session.show_virtual_kb = false;
-                cam_state.raised = false;
+                reset_session_overlays_and_camera(
+                    &mut session,
+                    &mut cam_state,
+                    &mut comms,
+                    &mut touch,
+                );
                 next_state.set(GameState::Bedroom);
             }
         }
@@ -3155,10 +3280,9 @@ fn apply_api_preset(cfg: &mut PlayerAiConfig, backend: AiBackendKind, base_url: 
     cfg.model = model.to_string();
 }
 
-/// Dirty-checked UI refresh for all dynamic labels, progress bars, joystick knob, viewfinder,
-/// modal keyboard-shift alignment, intercom, and revision-cached log snapshots.
+/// Dirty-checked refresh for all dynamic text labels and revision-cached log snapshots.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub fn update_dynamic_ui(
+pub fn update_dynamic_labels(
     state: Res<State<GameState>>,
     mut session: ResMut<GameSession>,
     (cam_state, toast, touch, log_panel, comms): (
@@ -3169,40 +3293,6 @@ pub fn update_dynamic_ui(
         Res<CommsOverlayState>,
     ),
     mut labels: Query<(&DynamicLabel, &mut Text, &mut TextColor)>,
-    mut stamina_bar: Query<(&mut Node, &mut BackgroundColor), With<StaminaBarFill>>,
-    mut instab_bar: Query<&mut Node, (With<InstabilityBarFill>, Without<StaminaBarFill>)>,
-    mut overlays: ParamSet<(
-        Query<&mut Node, With<ViewfinderRoot>>,
-        Query<&mut Node, With<IntercomBannerRoot>>,
-        Query<&mut Node, With<TouchHudRoot>>,
-        Query<&mut Node, With<LogOverlayRoot>>,
-        Query<(&mut Node, Option<&CommsOverlayRoot>), With<KbShiftableContainer>>,
-        Query<&mut Node, With<VirtualKbRoot>>,
-        Query<&mut Node, With<BedroomEpilogueCard>>,
-        Query<&mut Node, With<JoystickKnob>>,
-    )>,
-    mut flash: Query<
-        &mut BackgroundColor,
-        (
-            With<ShutterFlashOverlay>,
-            Without<StaminaBarFill>,
-            Without<BacklashOverlay>,
-        ),
-    >,
-    mut backlash: Query<
-        (&mut BackgroundColor, &mut BorderColor),
-        (With<BacklashOverlay>, Without<StaminaBarFill>),
-    >,
-    mut field_borders: Query<(&FieldButtonMarker, &mut BorderColor), Without<BacklashOverlay>>,
-    mut tag_bgs: Query<
-        (&UiAction, &mut BackgroundColor),
-        (
-            With<Button>,
-            Without<StaminaBarFill>,
-            Without<ShutterFlashOverlay>,
-            Without<BacklashOverlay>,
-        ),
-    >,
 ) {
     let current_state = *state.get();
     let edit_cfg = session.editing_config().clone();
@@ -3619,43 +3709,76 @@ pub fn update_dynamic_ui(
             }
         }
     }
+}
 
-    if let Ok((mut bar_node, mut bar_bg)) = stamina_bar.get_single_mut() {
+/// Update HUD progress bars, camera viewfinder, pixel-centered reticle, crosshair, intercom,
+/// and touch HUD using ONE unified `ParamSet` (8 queries, structurally immune to B0001!).
+#[allow(clippy::type_complexity)]
+pub fn update_hud_bars_and_camera_overlays(
+    session: Res<GameSession>,
+    cam_state: Res<LucidCameraState>,
+    touch: Res<TouchControls>,
+    mut nodes: ParamSet<(
+        Query<&mut Node, With<StaminaBarFill>>,
+        Query<&mut Node, With<InstabilityBarFill>>,
+        Query<&mut Node, With<ViewfinderRoot>>,
+        Query<&mut Node, With<ViewfinderReticleRoot>>,
+        Query<&mut Node, With<CrosshairRoot>>,
+        Query<&mut Node, With<IntercomBannerRoot>>,
+        Query<&mut Node, With<TouchHudRoot>>,
+        Query<&mut Node, With<JoystickKnob>>,
+    )>,
+) {
+    let clean_shot = cam_state.waiting_for_clean_screenshot;
+    let show_viewfinder = cam_state.raised && !clean_shot && !session.progress.sixth_flaw_found;
+
+    if let Ok(mut bar_node) = nodes.p0().get_single_mut() {
         let w = Val::Percent(session.stamina.current.clamp(0.0, 100.0));
         if bar_node.width != w {
             bar_node.width = w;
         }
-        let next_col = if session.stamina.exhausted {
-            Color::srgb(0.95, 0.24, 0.26)
-        } else if session.stamina.current < 25.0 {
-            Color::srgb(0.96, 0.68, 0.22)
-        } else {
-            Color::srgb(0.30, 0.88, 0.84)
-        };
-        set_color_if_changed(&mut bar_bg.0, next_col);
     }
-
-    if let Ok(mut ib) = instab_bar.get_single_mut() {
+    if let Ok(mut ib) = nodes.p1().get_single_mut() {
         let w = Val::Percent(session.narrative.instability.clamp(0.0, 100.0));
         if ib.width != w {
             ib.width = w;
         }
     }
-
-    if let Ok(mut vf) = overlays.p0().get_single_mut() {
+    if let Ok(mut vf) = nodes.p2().get_single_mut() {
         set_display_if_changed(
             &mut vf,
-            if cam_state.raised {
+            if show_viewfinder {
                 Display::Flex
             } else {
                 Display::None
             },
         );
     }
-    if let Ok(mut ic) = overlays.p1().get_single_mut() {
+    if let Ok(mut ret) = nodes.p3().get_single_mut() {
+        set_display_if_changed(
+            &mut ret,
+            if show_viewfinder {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
+    }
+    if let Ok(mut crosshair) = nodes.p4().get_single_mut() {
+        set_display_if_changed(
+            &mut crosshair,
+            if !cam_state.raised && !clean_shot && !session.progress.sixth_flaw_found {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
+    }
+    if let Ok(mut ic) = nodes.p5().get_single_mut() {
         set_display_if_changed(
             &mut ic,
-            if session.narrative.broadcast_timer > 0.0
+            if !clean_shot
+                && session.narrative.broadcast_timer > 0.0
                 && !session.narrative.current_broadcast.is_empty()
             {
                 Display::Flex
@@ -3664,17 +3787,46 @@ pub fn update_dynamic_ui(
             },
         );
     }
-    if let Ok(mut tr_node) = overlays.p2().get_single_mut() {
+    if let Ok(mut tr_node) = nodes.p6().get_single_mut() {
         set_display_if_changed(
             &mut tr_node,
-            if touch.show_touch_hud {
+            if touch.show_touch_hud && !clean_shot && !session.progress.sixth_flaw_found {
                 Display::Flex
             } else {
                 Display::None
             },
         );
     }
-    if let Ok(mut lr) = overlays.p3().get_single_mut() {
+    if let Ok(mut knob) = nodes.p7().get_single_mut() {
+        let lx = Val::Px(touch.joystick_visual_offset.x);
+        let ly = Val::Px(touch.joystick_visual_offset.y);
+        if knob.left != lx {
+            knob.left = lx;
+        }
+        if knob.top != ly {
+            knob.top = ly;
+        }
+    }
+}
+
+/// Update persistent & state-scoped modal overlays (Logs, Comms, Virtual KB, Bedroom Epilogue,
+/// and Toast Banner) using ONE unified `ParamSet` (structurally immune to B0001!).
+#[allow(clippy::type_complexity)]
+pub fn update_modal_overlays(
+    session: Res<GameSession>,
+    cam_state: Res<LucidCameraState>,
+    toast: Res<ToastNotice>,
+    log_panel: Res<LogPanelState>,
+    comms: Res<CommsOverlayState>,
+    mut modals: ParamSet<(
+        Query<&mut Node, With<LogOverlayRoot>>,
+        Query<(&mut Node, Option<&CommsOverlayRoot>), With<KbShiftableContainer>>,
+        Query<&mut Node, With<VirtualKbRoot>>,
+        Query<&mut Node, With<BedroomEpilogueCard>>,
+        Query<&mut Node, With<ToastBannerRoot>>,
+    )>,
+) {
+    if let Ok(mut lr) = modals.p0().get_single_mut() {
         set_display_if_changed(
             &mut lr,
             if log_panel.visible {
@@ -3684,6 +3836,7 @@ pub fn update_dynamic_ui(
             },
         );
     }
+
     // Shift Settings/Judging/Awakening/Comms cards to top-aligned whenever [KB] is visible!
     let target_align = if session.show_virtual_kb {
         AlignItems::FlexStart
@@ -3695,7 +3848,7 @@ pub fn update_dynamic_ui(
     } else {
         Val::Px(0.0)
     };
-    for (mut node, is_comms) in &mut overlays.p4() {
+    for (mut node, is_comms) in &mut modals.p1() {
         if is_comms.is_some() {
             set_display_if_changed(
                 &mut node,
@@ -3713,7 +3866,7 @@ pub fn update_dynamic_ui(
             node.padding.top = target_top_pad;
         }
     }
-    if let Ok(mut kb) = overlays.p5().get_single_mut() {
+    if let Ok(mut kb) = modals.p2().get_single_mut() {
         set_display_if_changed(
             &mut kb,
             if session.show_virtual_kb {
@@ -3723,7 +3876,7 @@ pub fn update_dynamic_ui(
             },
         );
     }
-    if let Ok(mut ep) = overlays.p6().get_single_mut() {
+    if let Ok(mut ep) = modals.p3().get_single_mut() {
         set_display_if_changed(
             &mut ep,
             if session.progress.sixth_flaw_found {
@@ -3733,41 +3886,60 @@ pub fn update_dynamic_ui(
             },
         );
     }
-    if let Ok(mut knob) = overlays.p7().get_single_mut() {
-        let lx = Val::Px(touch.joystick_visual_offset.x);
-        let ly = Val::Px(touch.joystick_visual_offset.y);
-        if knob.left != lx {
-            knob.left = lx;
-        }
-        if knob.top != ly {
-            knob.top = ly;
-        }
+    if let Ok(mut tb) = modals.p4().get_single_mut() {
+        let show_toast = toast.timer > 0.0
+            && !toast.text.is_empty()
+            && !cam_state.waiting_for_clean_screenshot;
+        set_display_if_changed(
+            &mut tb,
+            if show_toast {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
+    }
+}
+
+/// Update dynamic UI colors & selection borders using disjoint `ParamSet`s for
+/// `BackgroundColor` and `BorderColor` (zero fragile `Without<T>` chains, immune to B0001!).
+#[allow(clippy::type_complexity)]
+pub fn update_ui_colors_and_highlights(
+    session: Res<GameSession>,
+    cam_state: Res<LucidCameraState>,
+    mut bgs: ParamSet<(
+        Query<&mut BackgroundColor, With<StaminaBarFill>>,
+        Query<&mut BackgroundColor, With<ShutterFlashOverlay>>,
+        Query<&mut BackgroundColor, With<BacklashOverlay>>,
+        Query<(&UiAction, &mut BackgroundColor), With<Button>>,
+    )>,
+    mut borders: ParamSet<(
+        Query<&mut BorderColor, With<BacklashOverlay>>,
+        Query<(&FieldButtonMarker, &mut BorderColor)>,
+    )>,
+) {
+    if let Ok(mut bar_bg) = bgs.p0().get_single_mut() {
+        let next_col = if session.stamina.exhausted {
+            Color::srgb(0.95, 0.24, 0.26)
+        } else if session.stamina.current < 25.0 {
+            Color::srgb(0.96, 0.68, 0.22)
+        } else {
+            Color::srgb(0.30, 0.88, 0.84)
+        };
+        set_color_if_changed(&mut bar_bg.0, next_col);
     }
 
-    if let Ok(mut flash_bg) = flash.get_single_mut() {
+    if let Ok(mut flash_bg) = bgs.p1().get_single_mut() {
         let alpha = (cam_state.flash_timer / 0.25).clamp(0.0, 1.0) * 0.82;
         set_color_if_changed(&mut flash_bg.0, Color::srgba(1.0, 1.0, 1.0, alpha));
     }
-    if let Ok((mut bg, mut border)) = backlash.get_single_mut() {
-        let pulse = (session.progress.backlash_timer / 2.6).clamp(0.0, 1.0);
-        let assim_edge = (session.progress.assimilation / 100.0).clamp(0.0, 1.0) * 0.25;
+
+    let pulse = (session.progress.backlash_timer / 2.6).clamp(0.0, 1.0);
+    let assim_edge = (session.progress.assimilation / 100.0).clamp(0.0, 1.0) * 0.25;
+    if let Ok(mut bg) = bgs.p2().get_single_mut() {
         set_color_if_changed(&mut bg.0, Color::srgba(0.65, 0.05, 0.10, pulse * 0.26));
-        set_color_if_changed(
-            &mut border.0,
-            Color::srgba(0.95, 0.14, 0.20, (pulse * 0.8 + assim_edge).min(0.9)),
-        );
     }
-
-    for (marker, mut border) in &mut field_borders {
-        let next = if session.active_field == Some(marker.0) {
-            Color::srgb(0.40, 0.96, 0.90)
-        } else {
-            Color::srgba(0.45, 0.60, 0.68, 0.45)
-        };
-        set_color_if_changed(&mut border.0, next);
-    }
-
-    for (action, mut bg) in &mut tag_bgs {
+    for (action, mut bg) in &mut bgs.p3() {
         if let UiAction::SelectTag(cat) = *action {
             let next = if cam_state.selected_tag == cat {
                 Color::srgb(0.18, 0.56, 0.64)
@@ -3783,6 +3955,21 @@ pub fn update_dynamic_ui(
             };
             set_color_if_changed(&mut bg.0, next);
         }
+    }
+
+    if let Ok(mut border) = borders.p0().get_single_mut() {
+        set_color_if_changed(
+            &mut border.0,
+            Color::srgba(0.95, 0.14, 0.20, (pulse * 0.8 + assim_edge).min(0.9)),
+        );
+    }
+    for (marker, mut border) in &mut borders.p1() {
+        let next = if session.active_field == Some(marker.0) {
+            Color::srgb(0.40, 0.96, 0.90)
+        } else {
+            Color::srgba(0.45, 0.60, 0.68, 0.45)
+        };
+        set_color_if_changed(&mut border.0, next);
     }
 }
 

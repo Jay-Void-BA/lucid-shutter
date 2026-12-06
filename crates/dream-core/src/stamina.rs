@@ -46,12 +46,17 @@ impl HumanStamina {
     }
 
     /// Whether the player is physiologically allowed to sprint right now.
+    /// Matches the `<= 0.01` exhaustion threshold so 60–240 FPS frame steps always reach exhaustion
+    /// cleanly without oscillating between sprint and walk.
     pub fn can_sprint(&self) -> bool {
-        !self.exhausted && self.current > 0.5
+        !self.exhausted && self.current.is_finite() && self.current > 0.01
     }
 
     /// Normalized stamina fraction in 0.0..=1.0.
     pub fn ratio(&self) -> f32 {
+        if !self.current.is_finite() || !self.max.is_finite() || self.max <= 0.0 {
+            return 0.0;
+        }
         (self.current / self.max).clamp(0.0, 1.0)
     }
 
@@ -92,14 +97,37 @@ impl HumanStamina {
         difficulty: Difficulty,
         assimilation: f32,
     ) -> MovementEffort {
-        let dt = dt.clamp(0.0, 0.25);
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        if !self.current.is_finite() {
+            self.current = 100.0;
+        }
+        if !self.max.is_finite() || self.max <= 0.0 {
+            self.max = 100.0;
+        }
+        if !self.heart_rate_bpm.is_finite() {
+            self.heart_rate_bpm = 68.0;
+        }
+        if !self.breath_phase.is_finite() {
+            self.breath_phase = 0.0;
+        }
+        if !self.recovery_delay.is_finite() {
+            self.recovery_delay = 0.0;
+        }
         let (drain_rate, walk_regen, idle_regen, re_sprint_threshold) = match difficulty {
             Difficulty::Lucid => (13.0_f32, 11.0_f32, 24.0_f32, 20.0_f32),
             Difficulty::Liminal => (16.0_f32, 8.5_f32, 20.0_f32, 25.0_f32),
             Difficulty::Abyss => (20.0_f32, 6.5_f32, 17.0_f32, 30.0_f32),
         };
 
-        let pressure = (assimilation / 100.0).clamp(0.0, 1.0);
+        let pressure = if assimilation.is_finite() {
+            (assimilation / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let regen_factor = 1.0 - pressure * 0.28;
 
         let actual = match requested {
@@ -228,5 +256,34 @@ mod tests {
         }
 
         assert!(calm.current > pressured.current);
+    }
+
+    #[test]
+    fn sprinting_at_60fps_reaches_exhaustion_without_oscillation() {
+        let mut stamina = HumanStamina::new();
+        let dt = 1.0 / 60.0;
+        for _ in 0..600 {
+            stamina.tick(dt, MovementEffort::Sprinting, Difficulty::Lucid, 0.0);
+            if stamina.exhausted {
+                break;
+            }
+        }
+        assert!(stamina.exhausted);
+        assert_eq!(stamina.current, 0.0);
+    }
+
+    #[test]
+    fn nan_inputs_never_poison_stamina_state() {
+        let mut stamina = HumanStamina::new();
+        stamina.tick(
+            f32::NAN,
+            MovementEffort::Sprinting,
+            Difficulty::Liminal,
+            f32::NAN,
+        );
+        assert!(stamina.current.is_finite());
+        assert!(stamina.heart_rate_bpm.is_finite());
+        assert!(stamina.breath_phase.is_finite());
+        assert!(stamina.camera_sway_amplitude().is_finite());
     }
 }

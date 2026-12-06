@@ -106,6 +106,10 @@ pub struct LucidCameraState {
     /// True while waiting 1-2 frames in `Playing` for clean 3D screenshot before opening `Judging`.
     pub waiting_for_clean_screenshot: bool,
     pub screenshot_wait_timer: f32,
+    /// Monotonic nonce per shutter capture to drop stale background PNG encodes.
+    pub capture_nonce: u64,
+    /// Monotonic nonce per AI judge submission/cancel to prevent stale verdicts hijacking a new modal.
+    pub judge_nonce: u64,
     pub selected_tag: FlawCategory,
     pub reason_input: String,
     pub awaiting_ai_judge: bool,
@@ -122,6 +126,8 @@ impl Default for LucidCameraState {
             pending_capture: None,
             waiting_for_clean_screenshot: false,
             screenshot_wait_timer: 0.0,
+            capture_nonce: 0,
+            judge_nonce: 0,
             selected_tag: FlawCategory::PhysicalAnomaly,
             reason_input: String::new(),
             awaiting_ai_judge: false,
@@ -192,6 +198,7 @@ pub struct GameSession {
     #[allow(dead_code)]
     pub android_ime_prev_text: String,
     pub show_virtual_kb: bool,
+    pub prev_show_virtual_kb: bool,
     pub virtual_kb_shift: bool,
     pub just_locked_cursor: bool,
     pub last_log_revision: u64,
@@ -231,6 +238,7 @@ impl GameSession {
             ime_preedit: String::new(),
             android_ime_prev_text: String::new(),
             show_virtual_kb: false,
+            prev_show_virtual_kb: false,
             virtual_kb_shift: false,
             just_locked_cursor: false,
             last_log_revision: u64::MAX,

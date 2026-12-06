@@ -69,8 +69,8 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run dream-core unit tests
-        run: cargo test -p dream-core -- --nocapture
+      - name: Run workspace unit & headless Bevy ECS smoke tests
+        run: cargo test --workspace -- --nocapture
 
   build-desktop:
     name: Build Desktop (${{ matrix.label }})
@@ -191,9 +191,9 @@ jobs:
               <key>CFBundleIdentifier</key>
               <string>com.lucidshutter.game</string>
               <key>CFBundleVersion</key>
-              <string>0.2.1</string>
+              <string>0.2.2</string>
               <key>CFBundleShortVersionString</key>
-              <string>0.2.1</string>
+              <string>0.2.2</string>
               <key>CFBundleExecutable</key>
               <string>lucid-shutter</string>
               <key>CFBundleIconFile</key>
@@ -205,6 +205,8 @@ jobs:
           </dict>
           </plist>
           EOF
+          codesign --force --deep --sign - dist/LucidShutter.app
+          codesign --verify --deep --strict dist/LucidShutter.app
           cp README.md dist/
           tar -C dist -czf dist/${{ matrix.artifact }}.tar.gz LucidShutter.app README.md
 
@@ -218,8 +220,8 @@ jobs:
           [Desktop Entry]
           Name=Lucid Shutter
           Comment=3D Liminal Space & Dreamcore Investigation Game
-          Exec=./lucid-shutter
-          Icon=./lucid-shutter.png
+          Exec=sh -c "exec \"\$(dirname \"\$1\")/lucid-shutter\"" _ %k
+          Icon=lucid-shutter
           Terminal=false
           Type=Application
           Categories=Game;AdventureGame;
@@ -315,14 +317,19 @@ jobs:
 
       - name: Build Rust shared library for Android arm64
         run: |
-          NDK_DIR="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}"
+          # Prefer NDK r27+ so BOTH liblucid_shutter.so AND libc++_shared.so are 16KB page-size aligned!
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}}"
           if [ -z "$NDK_DIR" ] && [ -d "${ANDROID_HOME:-}/ndk" ]; then
             NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)
           fi
-          if [ -z "$NDK_DIR" ] && [ -x "${ANDROID_HOME:-}/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
-            NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
+          NDK_MAJOR=$(basename "${NDK_DIR:-0}" | cut -d. -f1)
+          if [ -z "$NDK_DIR" ] || ! [ "$NDK_MAJOR" -ge 27 ] 2>/dev/null; then
+            if [ -x "${ANDROID_HOME:-}/cmdline-tools/latest/bin/sdkmanager" ]; then
+              (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+              NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
+            fi
           fi
+          test -n "$NDK_DIR"
           echo "Using Android NDK: $NDK_DIR"
           export ANDROID_NDK_HOME="$NDK_DIR"
           export ANDROID_NDK_ROOT="$NDK_DIR"
@@ -331,13 +338,40 @@ jobs:
           cargo ndk -t arm64-v8a --platform 26 -o mobile/android/app/src/main/jniLibs \
             build --package lucid-shutter --lib --release
           LIBCPP="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-          if [ -f "$LIBCPP" ]; then
-            cp "$LIBCPP" mobile/android/app/src/main/jniLibs/arm64-v8a/
+          test -f "$LIBCPP"
+          cp "$LIBCPP" mobile/android/app/src/main/jniLibs/arm64-v8a/
+          READELF="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if [ -x "$READELF" ]; then
+            for so in mobile/android/app/src/main/jniLibs/arm64-v8a/*.so; do
+              echo "Verifying 16KB LOAD alignment for $so"
+              "$READELF" -lW "$so" | awk '
+                $1 == "LOAD" {
+                  found++;
+                  align = $NF;
+                  print;
+                  if (align != "0x4000" && align != "0x10000" && align != "0x40000") {
+                    print "ERROR: non-16KB LOAD alignment: " align > "/dev/stderr";
+                    bad = 1;
+                  }
+                }
+                END { if (found == 0 || bad) exit 1 }
+              '
+            done
           fi
 
       - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            export ANDROID_KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
+          fi
           gradle -p mobile/android assembleRelease --no-daemon
+          rm -f "${RUNNER_TEMP}/release.keystore"
           mkdir -p dist
           cp mobile/android/app/build/outputs/apk/release/app-release.apk \
             dist/lucid-shutter-android-arm64.apk

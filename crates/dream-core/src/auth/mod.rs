@@ -4,6 +4,7 @@ pub mod pkce;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use crate::narrative::{Language, SubjectArchive};
 use crate::Difficulty;
 
 static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Configure platform-native persistent app storage directory (Android `internal_data_path`,
 /// iOS `$HOME/Library/Application Support/LucidShutter`) before reading or saving configs.
@@ -20,21 +22,59 @@ pub fn set_app_data_dir(dir: PathBuf) {
     let _ = APP_DATA_DIR.set(dir);
 }
 
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Return true strictly when `url` parses cleanly as plain HTTP on local loopback (`localhost`,
+/// `127.0.0.1`, or `::1`) with NO userinfo (`username`/`password`), blocking spoofs such as
+/// `http://localhost:80@evil.com/v1` and `http://localhost.evil.com/v1`.
+pub fn is_local_loopback_http(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && is_loopback_host(&parsed)
+}
+
 /// Enforce HTTPS for all remote endpoints while allowing plain HTTP strictly on local loopback
-/// (for local Ollama / LM Studio / self-hosted proxies).
+/// (for local Ollama / LM Studio / self-hosted proxies), rejecting embedded credentials/userinfo.
 pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Endpoint URL is empty.".to_string());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Endpoint URL contains invalid whitespace or control characters.".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid endpoint URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Endpoint URL must not embed credentials (user@host).".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("Endpoint URL is missing a valid host.".to_string());
+    }
+    if parsed.scheme() == "https" {
         return Ok(trimmed.to_string());
     }
-    if lower.starts_with("http://localhost")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://[::1]")
-    {
+    if parsed.scheme() == "http" && is_loopback_host(&parsed) {
         return Ok(trimmed.to_string());
     }
     Err(
@@ -354,10 +394,8 @@ impl PlayerAiConfig {
         if self.active_credential().is_some() {
             return true;
         }
-        let url = self.base_url.to_ascii_lowercase();
-        url.starts_with("http://localhost")
-            || url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://[::1]")
+        // Only OpenAI-compatible local servers (Ollama / LM Studio) operate keyless on loopback.
+        self.backend == AiBackendKind::OpenAiCompatible && is_local_loopback_http(&self.base_url)
     }
 
     pub fn redacted_credential_summary(&self) -> String {
@@ -427,15 +465,27 @@ pub fn load_player_config() -> PlayerAiConfig {
     cfg
 }
 
-/// Write a private JSON file atomically (`tmp` + `rename`) with `0600` permissions on Unix.
+/// Write a private JSON file atomically (unique temp file + `rename`) with strict `0600`
+/// file permissions and `0700` parent directory permissions on Unix.
 fn write_private_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
-    let tmp_path = path.with_extension("json.tmp");
-    {
+    let seq = ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
         let mut opts = fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -447,8 +497,24 @@ fn write_private_atomic(path: &Path, content: &str) -> Result<(), String> {
         file.write_all(content.as_bytes())
             .map_err(|e| format!("failed to write temp file: {e}"))?;
         let _ = file.sync_all();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(tmp_path);
+        return Err(err);
     }
-    fs::rename(&tmp_path, path).map_err(|e| format!("failed to commit atomic save: {e}"))
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(format!("failed to commit atomic save: {err}"));
+    }
+    Ok(())
 }
 
 pub fn save_player_config(cfg: &PlayerAiConfig) -> Result<PathBuf, String> {
@@ -511,7 +577,15 @@ mod tests {
         assert!(validate_endpoint_url("https://api.openai.com/v1").is_ok());
         assert!(validate_endpoint_url("http://127.0.0.1:11434/v1").is_ok());
         assert!(validate_endpoint_url("http://localhost:8080/v1").is_ok());
+        assert!(validate_endpoint_url("http://[::1]:11434/v1").is_ok());
         assert!(validate_endpoint_url("http://api.openai.com/v1").is_err());
+        assert!(validate_endpoint_url("http://localhost.evil.com/v1").is_err());
+        assert!(validate_endpoint_url("http://127.0.0.1.attacker.example/v1").is_err());
+        assert!(validate_endpoint_url("http://localhost:80@evil.com/v1").is_err());
+        assert!(validate_endpoint_url("http://127.0.0.1:@evil.com/v1").is_err());
+        assert!(validate_endpoint_url("https:///").is_err());
+        assert!(validate_endpoint_url("file:///etc/passwd").is_err());
+        assert!(validate_endpoint_url("https://api.openai.com/v1 bad").is_err());
         assert!(validate_endpoint_url("").is_err());
     }
 

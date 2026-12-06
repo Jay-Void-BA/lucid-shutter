@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::auth::pkce::read_bounded_text;
+use crate::auth::pkce::{read_bounded_text, sanitize_and_truncate_error};
 use crate::auth::{validate_endpoint_url, OAuthConfig};
 use crate::logging::{log_event, redact_secret, LogLevel};
 
@@ -63,11 +63,14 @@ pub async fn start_device_flow(
     let status = resp.status();
     let body = read_bounded_text(resp, 256 * 1024).await?;
     if !status.is_success() {
-        return Err(format!("device flow HTTP {status}: {body}"));
+        let snippet = sanitize_and_truncate_error(&body, 240);
+        return Err(format!("device flow HTTP {status}: {snippet}"));
     }
 
     let prompt: DeviceCodePrompt = serde_json::from_str(&body)
         .map_err(|e| format!("failed to parse device code response: {e}"))?;
+    let _ = validate_endpoint_url(&prompt.verification_uri)
+        .map_err(|e| format!("Unsafe verification_uri from device flow server: {e}"))?;
     log_event(
         LogLevel::Info,
         "oauth",
@@ -79,7 +82,7 @@ pub async fn start_device_flow(
     Ok(prompt)
 }
 
-/// Poll the OAuth token endpoint until the user approves the device code or it expires.
+/// Poll the OAuth token endpoint until the user approves the device code or wall-clock `expires_in` elapses.
 pub async fn poll_device_token(
     client: &reqwest::Client,
     cfg: &OAuthConfig,
@@ -88,10 +91,19 @@ pub async fn poll_device_token(
     let token_url = validate_endpoint_url(&cfg.token_url)
         .map_err(|e| format!("Invalid OAuth Token URL: {e}"))?;
     let mut interval_secs = prompt.interval.max(3);
-    let max_polls = (prompt.expires_in / interval_secs).clamp(5, 90);
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(prompt.expires_in.clamp(30, 900));
 
-    for _ in 0..max_polls {
-        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let sleep_for = Duration::from_secs(interval_secs.min(60)).min(deadline - now);
+        tokio::time::sleep(sleep_for).await;
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
 
         let form = [
             ("client_id", cfg.client_id.trim()),

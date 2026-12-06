@@ -344,6 +344,7 @@ pub fn generate_procedural_chunk(
                 });
             }
             _ => {
+                // Place decor in the SW quadrant, strictly clear of NW & SE pillars and Level 0 partition.
                 props.push(PropSpec {
                     id: format!("decor_{}_{}", coord.x, coord.z),
                     kind: if rng.gen_bool(0.5) {
@@ -351,7 +352,7 @@ pub fn generate_procedural_chunk(
                     } else {
                         PropKind::PlantPot
                     },
-                    pos: [rng.gen_range(2.2..3.9), 0.0, rng.gen_range(2.0..3.8)],
+                    pos: [rng.gen_range(-3.8..-2.2), 0.0, rng.gen_range(2.2..3.8)],
                     rot_y: rng.gen_range(0.0..TAU),
                     scale: 1.0,
                     text: None,
@@ -513,9 +514,9 @@ fn spawn_flaw_prop(
                 id: format!("flaw_float_{}_{}", coord.x, coord.z),
                 kind: PropKind::Chair,
                 pos: if is_pool {
-                    [-4.5, 1.65, 2.8]
+                    [-4.65, 1.65, 2.8]
                 } else {
-                    [rng.gen_range(-3.6..-2.0), 1.65, rng.gen_range(2.0..3.8)]
+                    [rng.gen_range(-1.2..1.2), 1.65, rng.gen_range(2.6..3.8)]
                 },
                 rot_y: 0.7,
                 scale: 1.0,
@@ -530,15 +531,17 @@ fn spawn_flaw_prop(
             NonEuclideanEffect::None,
         ),
         1 => (
+            // Poolroom: aligned along Z on unobstructed west walkway (X [-5.57,-4.07], Z [1.78,4.86]).
+            // Other themes: centered along X in north bay, clear of Terminal, ServerRack & pillars.
             PropSpec {
                 id: format!("flaw_stairs_{}_{}", coord.x, coord.z),
                 kind: PropKind::Staircase,
                 pos: if is_pool {
-                    [4.55, 0.0, -2.6]
+                    [-4.82, 0.0, 3.35]
                 } else {
-                    [3.3, 0.0, -1.6]
+                    [-0.2, 0.0, -3.6]
                 },
-                rot_y: FRAC_PI_2,
+                rot_y: if is_pool { 0.0 } else { FRAC_PI_2 },
                 scale: 1.0,
                 text: None,
                 anomaly: AnomalyKind::CeilingStaircase,
@@ -572,11 +575,11 @@ fn spawn_flaw_prop(
                 id: format!("flaw_inverted_{}_{}", coord.x, coord.z),
                 kind: PropKind::Desk,
                 pos: if is_pool {
-                    [-4.5, 0.85, -1.8]
+                    [-4.82, 0.85, -2.5]
                 } else {
-                    [-2.8, 0.85, 2.8]
+                    [0.0, 0.85, 3.4]
                 },
-                rot_y: 0.4,
+                rot_y: if is_pool { FRAC_PI_2 } else { 0.2 },
                 scale: 1.0,
                 text: None,
                 anomaly: AnomalyKind::UpsideDownProp,
@@ -593,9 +596,9 @@ fn spawn_flaw_prop(
                 id: format!("flaw_shadow_{}_{}", coord.x, coord.z),
                 kind: PropKind::Pillar,
                 pos: if is_pool {
-                    [4.5, 0.0, -4.4]
+                    [4.65, 0.0, -4.65]
                 } else {
-                    [2.6, 0.0, -2.6]
+                    [0.8, 0.0, -3.2]
                 },
                 rot_y: 0.0,
                 scale: 1.0,
@@ -615,9 +618,9 @@ fn spawn_flaw_prop(
                 id: format!("flaw_weeping_{}_{}", coord.x, coord.z),
                 kind: PropKind::Chair,
                 pos: if is_pool {
-                    [4.55, 0.0, -1.2]
+                    [4.65, 0.0, -2.6]
                 } else {
-                    [2.8, 0.0, -2.8]
+                    [0.0, 0.0, -2.6]
                 },
                 rot_y: 0.0,
                 scale: 1.05,
@@ -637,9 +640,9 @@ fn spawn_flaw_prop(
                 id: format!("flaw_scale_{}_{}", coord.x, coord.z),
                 kind: PropKind::Chair,
                 pos: if is_pool {
-                    [-4.55, 0.0, 0.4]
+                    [-4.65, 0.0, 0.4]
                 } else {
-                    [-2.6, 0.0, -2.5]
+                    [-0.4, 0.0, -2.8]
                 },
                 rot_y: 0.5,
                 scale: 1.85,
@@ -724,13 +727,26 @@ pub fn mutate_chunk_behind_back(
     let mode = rng.gen_range(0..4);
     let is_pool = next.theme == RoomTheme::Poolroom;
 
+    // Ensure pushing the mutation prop never gets silently truncated at the 16-prop cap.
+    while next.props.len() >= 16 {
+        if let Some(pos) = next
+            .props
+            .iter()
+            .position(|p| !p.anomaly.is_flaw() && p.kind != PropKind::CeilingLight)
+        {
+            next.props.remove(pos);
+        } else {
+            next.props.pop();
+        }
+    }
+
     let summary = match mode {
         0 => {
-            // Keep freestanding doorway clear of Level 0 partition wall (z=0.6) and Poolroom basin.
+            // Keep freestanding doorway clear of Level 0 partition wall, Poolroom basin, and flaw_loop.
             let pos = if is_pool {
-                [0.0, 0.0, -4.55]
+                [0.0, 0.0, 4.55]
             } else {
-                [rng.gen_range(-2.2..2.2), 0.0, -1.8]
+                [rng.gen_range(-1.8..1.8), 0.0, -1.8]
             };
             next.props.push(PropSpec {
                 id: format!("shift_door_{}_{}_{}", coord.x, coord.z, mutation_index),
@@ -769,7 +785,7 @@ pub fn mutate_chunk_behind_back(
             next.props.push(PropSpec {
                 id: format!("shift_swap_{}_{}_{}", coord.x, coord.z, mutation_index),
                 kind: PropKind::Graffiti,
-                pos: [3.7, 1.65, 5.72],
+                pos: [-3.7, 1.65, 5.72],
                 rot_y: PI,
                 scale: 1.1,
                 text: Some(archive.note_for(mutation_index as usize, lang)),

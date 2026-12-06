@@ -7,7 +7,7 @@ use dream_core::narrative::{bedroom_aria_whisper, Language};
 
 use crate::app_state::{GameSession, ToastNotice};
 use crate::player::{reset_player_transform, MainCamera, PlayerRig};
-use crate::world_render::{BackwardsClockHand, InspectableTarget, WallCollider};
+use crate::world_render::{BackwardsClockHand, DreamWorldEntity, InspectableTarget, WallCollider};
 
 /// Marker for the serene Reality Morning Bedroom scene (with the hidden 6th Flaw easter egg).
 #[derive(Component)]
@@ -23,7 +23,12 @@ pub fn enter_reality_bedroom(
     mut toast: ResMut<ToastNotice>,
     mut rig_q: Query<(&mut PlayerRig, &mut Transform)>,
     mut cam_q: Query<&mut DistanceFog, With<MainCamera>>,
+    dream_entities: Query<Entity, With<DreamWorldEntity>>,
 ) {
+    // Defense-in-depth: guarantee zero residual dream-world entities remain inside the Bedroom.
+    for entity in &dream_entities {
+        commands.entity(entity).despawn_recursive();
+    }
     log_event(
         LogLevel::Info,
         "bedroom",
@@ -138,6 +143,7 @@ pub fn enter_reality_bedroom(
         WallCollider {
             min: Vec2::new(-3.4, -2.85),
             max: Vec2::new(-1.4, -0.35),
+            max_y: 0.55,
         },
     ));
     commands.spawn((
@@ -156,6 +162,7 @@ pub fn enter_reality_bedroom(
         WallCollider {
             min: Vec2::new(1.1, -3.59),
             max: Vec2::new(2.7, -2.81),
+            max_y: 0.78,
         },
     ));
 

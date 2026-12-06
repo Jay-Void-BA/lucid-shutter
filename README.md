@@ -29,7 +29,7 @@
   - 冲刺消耗体力并拉升心率（BPM），站立静止的回气速度远高于慢走；冲刺后存在短促喘息滞后，低体力触发乳酸减速，力竭后需恢复至阈值方可再次冲刺，并伴随镜头呼吸晃动与心跳音效。
 - **离线高难度模式 + 玩家自带外部 AI（零内置密钥）**
   - 开箱即用离线模式（含正常混淆道具与更隐蔽的异常分布，考验真正观察力）。
-  - 也可在设置中接入您自己的 **OpenAI 兼容接口（含本地 Ollama / LM Studio）、OpenRouter、Google Gemini、Anthropic Claude**，同时支持 **API Key** 与 **OAuth 2.0（PKCE / Device Flow）**，所有凭据仅加密/本地保存于设备私有目录，仓库不含任何密钥。
+  - 也可在设置中接入您自己的 **OpenAI 兼容接口（含本地 Ollama / LM Studio）、OpenRouter、Google Gemini、Anthropic Claude**，同时支持 **API Key** 与 **OAuth 2.0（PKCE / Device Flow）**，所有凭据仅以私有权限（Unix `0600` / 移动端应用沙盒）保存于设备本地私有目录，仓库不含任何密钥。
 - **完整中文 / English 双语切换 + 多指触控自定义**
   - 优先直接加载各平台原生系统无衬线字体（Windows 微软雅黑 / macOS & iOS 苹方 / Android & Linux 系统黑体），并内置开源 Noto Sans SC 黑体作为兜底，全平台清晰无乱码。
   - 移动端提供仿 Minecraft 基岩版清爽 HUD 与真 3+ 指多指触控：可在设置中自由切换 **摇杆（上推自动冲刺）** 或 **可滑动十字方向键（D-Pad）**、左右手互换、按键缩放与灵敏度，并支持系统软键盘 IME 与内置 `[KB]` 触控键盘兜底。
@@ -60,7 +60,7 @@
 | 平台 | 构建产物 | 说明 |
 | --- | --- | --- |
 | **Windows (x86_64)** | `lucid-shutter-windows-x86_64.zip` | 解压后直接运行 `lucid-shutter.exe` |
-| **macOS (Apple Silicon arm64)** | `lucid-shutter-macos-arm64.tar.gz` | 解压后打开 `LucidShutter.app`（首次未公证可在隐私与安全性中放行） |
+| **macOS (Apple Silicon arm64)** | `lucid-shutter-macos-arm64.tar.gz` | 解压后打开 `LucidShutter.app`（首次未公证可在隐私与安全性中放行，macOS 15+ 若提示隔离可执行 `xattr -cr LucidShutter.app`） |
 | **Linux (x86_64)** | `lucid-shutter-linux-x86_64.tar.gz` | 解压后运行 `./lucid-shutter` |
 | **Android (arm64-v8a)** | `lucid-shutter-android-arm64.apk` | 直接侧载安装（Android 8.0+ / API 26+） |
 | **iOS (arm64)** | `lucid-shutter-ios-arm64-unsigned.ipa` | 未签名 IPA，可使用 AltStore / SideStore / Sideloadly 或自行 Xcode 重签安装（iOS 16+） |

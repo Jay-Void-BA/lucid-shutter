@@ -109,7 +109,8 @@ pub fn sync_cursor_lock(
         && matches!(*state.get(), GameState::Playing | GameState::Bedroom)
         && !log_panel.visible
         && !comms.open
-        && !touch.show_touch_hud
+        && !cfg!(any(target_os = "android", target_os = "ios"))
+        && touch.active_fingers.is_empty()
         && !session.progress.sixth_flaw_found
         && !cam_state.waiting_for_clean_screenshot;
 
@@ -135,7 +136,16 @@ pub fn sync_cursor_lock(
         && !clicked_ui
         && window.cursor_options.grab_mode == CursorGrabMode::None
     {
-        window.cursor_options.grab_mode = CursorGrabMode::Locked;
+        // winit 0.30 does not support CursorGrabMode::Locked on Windows (returns NotSupported);
+        // Confined + hidden works reliably with Win32 raw MouseMotion events.
+        #[cfg(target_os = "windows")]
+        {
+            window.cursor_options.grab_mode = CursorGrabMode::Confined;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            window.cursor_options.grab_mode = CursorGrabMode::Locked;
+        }
         window.cursor_options.visible = false;
         session.just_locked_cursor = true;
     }
@@ -172,7 +182,13 @@ pub fn read_mobile_touch_input(
         || touch.hardware_touch_detected
         || session.config.touch.force_show_touch_hud;
 
-    if !matches!(*state.get(), GameState::Playing | GameState::Bedroom)
+    let (win_w, scale_factor, window_focused) = windows
+        .get_single()
+        .map(|w| (w.width(), w.scale_factor(), w.focused))
+        .unwrap_or((1280.0, 1.0, true));
+
+    if !window_focused
+        || !matches!(*state.get(), GameState::Playing | GameState::Bedroom)
         || log_panel.visible
         || comms.open
         || session.progress.sixth_flaw_found
@@ -185,11 +201,6 @@ pub fn read_mobile_touch_input(
         touch_events.clear();
         return;
     }
-
-    let (win_w, scale_factor) = windows
-        .get_single()
-        .map(|w| (w.width(), w.scale_factor()))
-        .unwrap_or((1280.0, 1.0));
 
     let hit_zone = |logical_pos: Vec2| -> Option<TouchZoneKind> {
         let phys = logical_pos * scale_factor;
@@ -310,13 +321,12 @@ pub fn read_mobile_touch_input(
                 if let Some(role) = touch.active_fingers.get_mut(&ev.id) {
                     match role {
                         TouchRole::Joystick { origin } => {
-                            let radius =
-                                (64.0 * session.config.touch.button_scale * effective_ui_scale)
-                                    .max(24.0);
+                            let btn_scale = session.config.touch.button_scale.clamp(0.75, 1.35);
+                            let radius = (64.0 * btn_scale * effective_ui_scale).max(24.0);
                             let delta = (ev.position - *origin) / radius;
                             let clamped = delta.clamp_length_max(1.0);
                             touch.move_axis = clamped;
-                            touch.joystick_visual_offset = clamped * 36.0;
+                            touch.joystick_visual_offset = clamped * (36.0 * btn_scale);
                             // Bedrock-style push-forward auto-sprint!
                             touch.joystick_auto_sprint = clamped.y < -0.82;
                         }
@@ -433,6 +443,12 @@ pub fn update_player_and_dream(
         if let Ok((_, mut rig_tf)) = rig_q.get_single_mut() {
             rig_tf.translation = Vec3::new((t * 0.25).sin() * 1.4, 1.68, 2.2);
             rig_tf.rotation = Quat::from_rotation_y((t * 0.18).sin() * 0.35);
+        }
+        if let Ok((mut cam_tf, mut proj, _)) = cam_q.get_single_mut() {
+            cam_tf.rotation = Quat::IDENTITY;
+            if let Projection::Perspective(ref mut persp) = *proj {
+                persp.fov = 72.0_f32.to_radians();
+            }
         }
         return;
     }

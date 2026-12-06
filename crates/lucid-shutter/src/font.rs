@@ -72,6 +72,12 @@ impl FromWorld for UiFont {
     }
 }
 
+/// Minimum byte size for a genuine CJK sans-serif font (all real Chinese sans fonts such as
+/// YaHei, PingFang, NotoSansSC, MiSans, HarmonyOS Sans, OPPOSans, vivoSans, and WenQuanYi are
+/// 3.5 MB–30 MB, whereas Latin-only fonts like Android's `CarroisGothicSC-Regular.ttf` (~41 KB)
+/// or `SegoeUI.ttf` (~960 KB) lack Chinese glyphs).
+const MIN_CJK_FONT_BYTES: usize = 1_500_000;
+
 fn load_os_system_sans_font() -> Option<(String, Font)> {
     let candidates: &[&str] = {
         #[cfg(target_os = "windows")]
@@ -81,26 +87,35 @@ fn load_os_system_sans_font() -> Option<(String, Font)> {
                 r"C:\Windows\Fonts\msyh.ttf",
                 r"C:\Windows\Fonts\Deng.ttf",
                 r"C:\Windows\Fonts\simhei.ttf",
-                r"C:\Windows\Fonts\segoeui.ttf",
             ]
         }
         #[cfg(target_os = "macos")]
         {
+            // Prefer Hiragino Sans GB (TTC index 0 is Simplified Chinese) over PingFang.ttc /
+            // STHeiti Medium.ttc (whose TTC index 0 is Traditional HK/TC in ab_glyph); fallback is
+            // embedded Noto Sans SC.
             &[
-                "/System/Library/Fonts/PingFang.ttc",
                 "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                "/System/Library/Fonts/STHeiti Medium.ttc",
                 "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             ]
         }
         #[cfg(target_os = "ios")]
         {
-            &[
-                "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
-                "/System/Library/Fonts/Core/PingFang.ttc",
-                "/System/Library/Fonts/CoreUI/PingFang.ttc",
-                "/System/Library/Fonts/Core/STHeiti-Medium.ttc",
-            ]
+            // iOS PingFang.ttc / STHeiti-Medium.ttc have Traditional HK/TC at TTC face index 0;
+            // when embedded single-face Noto Sans SC is bundled, prefer it cleanly!
+            #[cfg(has_embedded_cjk_font)]
+            {
+                &[]
+            }
+            #[cfg(not(has_embedded_cjk_font))]
+            {
+                &[
+                    "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+                    "/System/Library/Fonts/Core/PingFang.ttc",
+                    "/System/Library/Fonts/CoreUI/PingFang.ttc",
+                    "/System/Library/Fonts/Core/STHeiti-Medium.ttc",
+                ]
+            }
         }
         #[cfg(target_os = "android")]
         {
@@ -118,9 +133,10 @@ fn load_os_system_sans_font() -> Option<(String, Font)> {
         }
         #[cfg(target_os = "linux")]
         {
+            // Prefer Simplified Chinese single-face sans or WenQuanYi over JP-first NotoSansCJK.ttc.
             &[
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+                "/usr/share/fonts/noto-cjk/NotoSansSC-Regular.otf",
                 "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
                 "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
                 "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -159,43 +175,87 @@ fn load_os_system_sans_font() -> Option<(String, Font)> {
 
 fn try_read_font(path: &Path) -> Option<Font> {
     let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 4096 {
+    if bytes.len() < MIN_CJK_FONT_BYTES {
         return None;
     }
     Font::try_from_bytes(bytes).ok()
 }
 
+/// Strictly match genuine Simplified Chinese sans-serif single-face fonts on Android while
+/// rejecting Latin Small Caps (`CarroisGothicSC-Regular.ttf`), TTC collections, Kai, and Serif.
+#[allow(dead_code)]
+pub(crate) fn is_android_cjk_sans_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let is_single_font = lower.ends_with(".ttf") || lower.ends_with(".otf");
+    if !is_single_font {
+        return false;
+    }
+    let is_cjk_sans_family = lower.starts_with("notosanssc")
+        || lower.starts_with("notosanscjksc")
+        || lower.starts_with("sourcehansanssc")
+        || lower.starts_with("misans")
+        || lower.starts_with("harmonyos_sans_sc")
+        || lower.starts_with("harmonyossanssc")
+        || lower.starts_with("opposans")
+        || lower.starts_with("vivosans")
+        || lower.starts_with("droidsansfallback");
+    let is_excluded = lower.contains("kai")
+        || lower.contains("serif")
+        || lower.contains("song")
+        || lower.contains("mono")
+        || lower.contains("emoji")
+        || lower.contains("bold")
+        || lower.contains("italic")
+        || lower.contains("thin")
+        || lower.contains("light")
+        || lower.contains("black")
+        || lower.contains("heavy");
+    is_cjk_sans_family && !is_excluded
+}
+
 #[cfg(target_os = "android")]
 fn scan_android_system_cjk_sans(dir: &Path) -> Option<(String, Font)> {
     let entries = std::fs::read_dir(dir).ok()?;
+    let mut matches: Vec<(bool, String, std::path::PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let lower = name.to_ascii_lowercase();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        // Skip .ttc collections (Japanese index 0); fall back to embedded Noto Sans SC instead.
-        let is_single_font = matches!(ext.as_deref(), Some("ttf" | "otf"));
-        let is_sc_sans = lower.contains("sc")
-            || lower.contains("misans")
-            || lower.contains("harmony")
-            || lower.contains("opposans")
-            || lower.contains("vivosans")
-            || lower.contains("fallback");
-        let is_excluded = lower.contains("kai")
-            || lower.contains("serif")
-            || lower.contains("song")
-            || lower.contains("mono")
-            || lower.contains("emoji");
-        if is_single_font && is_sc_sans && !is_excluded {
-            if let Some(font) = try_read_font(&path) {
-                return Some((path.display().to_string(), font));
-            }
+        if is_android_cjk_sans_filename(name) {
+            let lower = name.to_ascii_lowercase();
+            let is_regular = lower.contains("regular");
+            matches.push((!is_regular, lower, path));
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, path) in matches {
+        if let Some(font) = try_read_font(&path) {
+            return Some((path.display().to_string(), font));
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_font_filter_rejects_carrois_gothic_sc_and_accepts_real_cjk_sans() {
+        // Real-device Pixel 10 regression test: "SC" in CarroisGothicSC means Small Caps!
+        assert!(!is_android_cjk_sans_filename("CarroisGothicSC-Regular.ttf"));
+        assert!(!is_android_cjk_sans_filename("NotoSansCJK-Regular.ttc"));
+        assert!(!is_android_cjk_sans_filename("NotoSerifSC-Regular.otf"));
+        assert!(!is_android_cjk_sans_filename("STKaiti.ttf"));
+        assert!(!is_android_cjk_sans_filename("Roboto-Regular.ttf"));
+        assert!(!is_android_cjk_sans_filename("MiSans-Bold.ttf"));
+
+        assert!(is_android_cjk_sans_filename("NotoSansSC-Regular.otf"));
+        assert!(is_android_cjk_sans_filename("MiSans-Regular.ttf"));
+        assert!(is_android_cjk_sans_filename("HarmonyOS_Sans_SC_Regular.ttf"));
+        assert!(is_android_cjk_sans_filename("OPPOSans-Regular.ttf"));
+        assert!(is_android_cjk_sans_filename("vivoSansSC-Regular.ttf"));
+        assert!(is_android_cjk_sans_filename("DroidSansFallback.ttf"));
+    }
 }

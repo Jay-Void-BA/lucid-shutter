@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.2.1)"
+        description: "Release tag name (e.g. v0.2.2)"
         required: true
-        default: "v0.2.1"
+        default: "v0.2.2"
       prerelease:
         description: "Mark as Pre-release (default: true)"
         type: boolean
@@ -22,6 +22,7 @@ permissions:
 jobs:
   build-all:
     uses: ./.github/workflows/ci.yml
+    secrets: inherit
 
   publish-release:
     name: Publish GitHub Pre-release
@@ -45,6 +46,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
           name: "Lucid Shutter ${{ inputs.tag || github.ref_name }}"
           prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease == false && 'false' || 'true' }}
           generate_release_notes: true

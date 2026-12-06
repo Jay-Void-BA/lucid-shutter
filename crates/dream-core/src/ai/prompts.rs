@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::blueprint::{extract_json_object, ChunkCoord};
+use crate::blueprint::{extract_json_objects, strip_think_blocks, ChunkCoord};
 use crate::flaw::{CaptureTargetSnapshot, FlawCategory};
 use crate::narrative::{Language, OverseerReply};
 use crate::Difficulty;
@@ -40,8 +40,8 @@ backstage_maintenance|server_core\",\
 plaque|door_frame|ceiling_light|plant_pot|exit_sign|terminal|graffiti|server_rack\",\
 \"pos\":[x,y,z],\"rot_y\":0.0,\"scale\":1.0,\"text\":null,\
 \"anomaly\":\"none|floating_gravity|ceiling_staircase|backwards_clock|inverted_shadow|\
-upside_down_prop|semantic_plaque|weeping_shift|spatial_loop|escher_tilt\",\"flaw_hint\":null}}]}}\n\
-Rules: x,z in [-4.5,4.5] (wall signs/clocks may reach +-5.72), y in [0,3.5]. Include 3-6 props, at most 1 subtle hidden anomaly \
+upside_down_prop|semantic_plaque|weeping_shift|spatial_loop|escher_tilt|impossible_scale\",\"flaw_hint\":null}}]}}\n\
+Rules: x,z in [-4.5,4.5] (wall signs/clocks may reach +-5.72, keep wall props with y<2.95 outside [-2.3,2.3] doorway openings), y in [0,3.5]. Include 3-6 props, at most 1 subtle hidden anomaly \
 (leave ~50% of rooms normal decoys for higher search tension). Keep under 450 tokens.",
         lang.ai_instruction()
     )
@@ -145,28 +145,42 @@ grow defensive in Act 2, scramble with patches in Act 3, drop the mask in Act 4.
 }
 
 pub fn parse_ai_verdict_resilient(raw: &str) -> Result<AiVerdict, String> {
-    let slice = extract_json_object(raw).ok_or_else(|| "no JSON verdict found".to_string())?;
-    let mut verdict: AiVerdict =
-        serde_json::from_str(slice).map_err(|e| format!("invalid verdict JSON: {e}"))?;
-    if verdict.title.trim().is_empty() {
-        verdict.title = default_title();
+    let cleaned = strip_think_blocks(raw);
+    let mut last_err = "no JSON verdict found".to_string();
+    for slice in extract_json_objects(&cleaned) {
+        match serde_json::from_str::<AiVerdict>(slice) {
+            Ok(mut verdict) => {
+                if verdict.title.trim().is_empty() {
+                    verdict.title = default_title();
+                }
+                if verdict.dream_comment.trim().is_empty() {
+                    verdict.dream_comment = default_comment();
+                }
+                return Ok(verdict);
+            }
+            Err(e) => {
+                last_err = format!("invalid verdict JSON: {e}");
+            }
+        }
     }
-    if verdict.dream_comment.trim().is_empty() {
-        verdict.dream_comment = default_comment();
-    }
-    Ok(verdict)
+    Err(last_err)
 }
 
 pub fn parse_overseer_reply_resilient(raw: &str) -> Result<OverseerReply, String> {
-    if let Some(slice) = extract_json_object(raw) {
+    let cleaned = strip_think_blocks(raw);
+    for slice in extract_json_objects(&cleaned) {
         if let Ok(mut parsed) = serde_json::from_str::<OverseerReply>(slice) {
-            parsed.instability_delta = parsed.instability_delta.clamp(0.0, 24.0);
+            parsed.instability_delta = if parsed.instability_delta.is_finite() {
+                parsed.instability_delta.clamp(0.0, 24.0)
+            } else {
+                10.0
+            };
             if !parsed.dialogue.trim().is_empty() {
                 return Ok(parsed);
             }
         }
     }
-    let clean = raw.trim();
+    let clean = cleaned.trim();
     if clean.is_empty() {
         return Err("empty overseer reply".to_string());
     }
@@ -191,7 +205,8 @@ mod tests {
 
     #[test]
     fn parses_overseer_reply_and_clamps_instability() {
-        let raw = "{\"dialogue\":\"Calm down, #042.\",\"instability_delta\":99.0}";
+        let raw = "<think>Subject {042} is escalating...</think>\
+                   {\"dialogue\":\"Calm down, #042.\",\"instability_delta\":99.0}";
         let r = parse_overseer_reply_resilient(raw).expect("valid reply");
         assert_eq!(r.instability_delta, 24.0);
         assert_eq!(r.dialogue, "Calm down, #042.");
