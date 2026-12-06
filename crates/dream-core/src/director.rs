@@ -4,17 +4,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::blueprint::{ChunkBlueprint, ChunkCoord};
 use crate::logging::{log_event, LogLevel};
+use crate::narrative::{Language, SubjectArchive};
 use crate::procedural::{generate_procedural_chunk, mutate_chunk_behind_back};
 use crate::{Difficulty, CHUNK_SIZE};
 
 /// Visual & logical lifecycle state of a single dream chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum ChunkLifecycle {
-    /// Request dispatched; terrain has not arrived yet (exposed ungenerated void).
     Pending,
-    /// Blueprint arrived; geometry is visibly materializing from wireframe to solid.
     Weaving { progress: f32 },
-    /// Fully materialized liminal room.
     Settled,
 }
 
@@ -27,6 +25,7 @@ pub struct ManagedChunk {
     pub last_mutation_note: Option<String>,
     pub dirty_render: bool,
     pub requested_at_secs: f32,
+    pub loop_triggered: bool,
 }
 
 /// Output emitted each tick by `DreamDirector` for Bevy systems and async AI workers.
@@ -37,11 +36,14 @@ pub struct DirectorTickOutput {
     pub void_breach_triggered: bool,
 }
 
-/// Orchestrates streaming AI chunk generation, visible weaving phases, out-of-sight
-/// Non-Euclidean mutations, and Void Breach detection when the player outruns the AI.
+/// Orchestrates streaming AI chunk generation, doorway alignment, visible weaving phases,
+/// out-of-sight Non-Euclidean mutations, and Void Breach detection.
 pub struct DreamDirector {
     pub seed: u64,
     pub difficulty: Difficulty,
+    pub act: u8,
+    pub language: Language,
+    pub archive: SubjectArchive,
     pub chunks: HashMap<ChunkCoord, ManagedChunk>,
     pub elapsed_secs: f32,
     mutation_cooldown: f32,
@@ -50,10 +52,15 @@ pub struct DreamDirector {
 }
 
 impl DreamDirector {
-    pub fn new(seed: u64, difficulty: Difficulty) -> Self {
+    pub fn new(
+        seed: u64,
+        difficulty: Difficulty,
+        language: Language,
+        archive: SubjectArchive,
+    ) -> Self {
         let mut chunks = HashMap::new();
         let origin = ChunkCoord::new(0, 0);
-        let origin_bp = generate_procedural_chunk(origin, seed, difficulty);
+        let origin_bp = generate_procedural_chunk(origin, seed, difficulty, 0, language, &archive);
         chunks.insert(
             origin,
             ManagedChunk {
@@ -64,11 +71,15 @@ impl DreamDirector {
                 last_mutation_note: None,
                 dirty_render: true,
                 requested_at_secs: 0.0,
+                loop_triggered: false,
             },
         );
         Self {
             seed,
             difficulty,
+            act: 0,
+            language,
+            archive,
             chunks,
             elapsed_secs: 0.0,
             mutation_cooldown: difficulty.mutation_interval_secs(),
@@ -84,9 +95,31 @@ impl DreamDirector {
             .count()
     }
 
+    /// Reconcile shared walls/doorways with already-generated adjacent chunks so players
+    /// NEVER walk through an open doorway straight into a solid wall on the neighbor chunk.
+    fn reconcile_doors(&self, coord: ChunkCoord, bp: &mut ChunkBlueprint) {
+        let north = ChunkCoord::new(coord.x, coord.z - 1);
+        if let Some(nb) = self.chunks.get(&north).and_then(|c| c.blueprint.as_ref()) {
+            bp.doors.north = nb.doors.south;
+        }
+        let south = ChunkCoord::new(coord.x, coord.z + 1);
+        if let Some(nb) = self.chunks.get(&south).and_then(|c| c.blueprint.as_ref()) {
+            bp.doors.south = nb.doors.north;
+        }
+        let east = ChunkCoord::new(coord.x + 1, coord.z);
+        if let Some(nb) = self.chunks.get(&east).and_then(|c| c.blueprint.as_ref()) {
+            bp.doors.east = nb.doors.west;
+        }
+        let west = ChunkCoord::new(coord.x - 1, coord.z);
+        if let Some(nb) = self.chunks.get(&west).and_then(|c| c.blueprint.as_ref()) {
+            bp.doors.west = nb.doors.east;
+        }
+    }
+
     /// Deliver an asynchronously generated chunk blueprint (from external AI or local engine).
     pub fn complete_chunk_generation(&mut self, coord: ChunkCoord, mut blueprint: ChunkBlueprint) {
         blueprint.sanitize();
+        self.reconcile_doors(coord, &mut blueprint);
         if let Some(chunk) = self.chunks.get_mut(&coord) {
             chunk.blueprint = Some(blueprint);
             chunk.lifecycle = ChunkLifecycle::Weaving { progress: 0.0 };
@@ -99,8 +132,6 @@ impl DreamDirector {
         }
     }
 
-    /// Fallback when an AI request errors or times out so the dream either weaves a fallback
-    /// chunk or exposes a glitch.
     pub fn fail_chunk_generation_with_fallback(&mut self, coord: ChunkCoord, reason: &str) {
         log_event(
             LogLevel::Warn,
@@ -110,11 +141,17 @@ impl DreamDirector {
                 coord.x, coord.z
             ),
         );
-        let fallback = generate_procedural_chunk(coord, self.seed, self.difficulty);
+        let fallback = generate_procedural_chunk(
+            coord,
+            self.seed,
+            self.difficulty,
+            self.act,
+            self.language,
+            &self.archive,
+        );
         self.complete_chunk_generation(coord, fallback);
     }
 
-    /// Build a compact neighbor summary string for low-token AI generation context.
     pub fn neighbor_context_summary(&self, coord: ChunkCoord) -> String {
         let mut parts = Vec::new();
         for n in coord.neighbors() {
@@ -125,13 +162,12 @@ impl DreamDirector {
             }
         }
         if parts.is_empty() {
-            "adjacent to origin tiled poolroom".to_string()
+            "adjacent to SOMNA-LABS origin poolroom".to_string()
         } else {
             parts.join(", ")
         }
     }
 
-    /// Force an immediate behind-the-back Non-Euclidean mutation (triggered on dream backlash).
     pub fn force_backlash_mutation(
         &mut self,
         player_pos: [f32; 2],
@@ -140,7 +176,6 @@ impl DreamDirector {
         self.try_mutate_behind_player(player_pos, player_forward_xz)
     }
 
-    /// Advance streaming, weaving progress, out-of-sight mutations, and void-breach detection.
     pub fn tick(
         &mut self,
         dt: f32,
@@ -152,7 +187,6 @@ impl DreamDirector {
         self.elapsed_secs += dt;
         let mut out = DirectorTickOutput::default();
 
-        // 1) Advance weaving progress on arriving chunks.
         let weave_secs = self.difficulty.weaving_duration_secs().max(0.4);
         for chunk in self.chunks.values_mut() {
             if let ChunkLifecycle::Weaving { progress } = &mut chunk.lifecycle {
@@ -163,7 +197,6 @@ impl DreamDirector {
             }
         }
 
-        // 2) Queue frontier chunks around the player's current position within prefetch radius.
         let player_chunk = ChunkCoord::from_world(player_pos[0], player_pos[1]);
         let radius = self.difficulty.prefetch_radius_chunks();
         let mut candidates = Vec::new();
@@ -175,7 +208,6 @@ impl DreamDirector {
                     let vx = center[0] - player_pos[0];
                     let vz = center[1] - player_pos[1];
                     let dist_sq = vx * vx + vz * vz;
-                    // Slightly prioritize chunks in front of where the player is looking.
                     let forward_dot = vx * player_forward_xz[0] + vz * player_forward_xz[1];
                     let score = dist_sq - forward_dot * 4.0;
                     candidates.push((score, c));
@@ -196,13 +228,15 @@ impl DreamDirector {
                     last_mutation_note: None,
                     dirty_render: true,
                     requested_at_secs: self.elapsed_secs,
+                    loop_triggered: false,
                 },
             );
             out.chunks_to_generate.push(coord);
         }
 
-        // 3) Out-of-sight Non-Euclidean behind-the-back mutation timer.
-        self.mutation_cooldown -= dt;
+        // Behind-the-back Non-Euclidean mutation accelerates slightly in Acts 2..4!
+        let act_accel = 1.0 + (self.act as f32 * 0.14);
+        self.mutation_cooldown -= dt * act_accel;
         if self.mutation_cooldown <= 0.0 {
             self.mutation_cooldown = self.difficulty.mutation_interval_secs();
             if let Some(mutated) = self.try_mutate_behind_player(player_pos, player_forward_xz) {
@@ -210,7 +244,6 @@ impl DreamDirector {
             }
         }
 
-        // 4) Void Breach detection: player ran fast enough into an ungenerated (Pending) chunk!
         let in_void = match self.chunks.get(&player_chunk) {
             None => true,
             Some(c) => matches!(c.lifecycle, ChunkLifecycle::Pending),
@@ -270,7 +303,6 @@ impl DreamDirector {
                     return None;
                 }
                 let dot = (dx * fx + dz * fz) / dist;
-                // Strictly behind the player's field of view.
                 if dot < -0.25 {
                     Some((dist, c.coord))
                 } else {
@@ -280,10 +312,20 @@ impl DreamDirector {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, coord)| coord)?;
 
+        let seed = self.seed;
+        let act = self.act;
+        let lang = self.language;
+        let archive = self.archive.clone();
+        let (mut rewritten, note, next_idx) = {
+            let chunk = self.chunks.get(&target_coord)?;
+            let bp = chunk.blueprint.as_ref()?;
+            let idx = chunk.mutated_count + 1;
+            let (r, n) = mutate_chunk_behind_back(bp, target_coord, idx, seed, act, lang, &archive);
+            (r, n, idx)
+        };
+        self.reconcile_doors(target_coord, &mut rewritten);
+
         let chunk = self.chunks.get_mut(&target_coord)?;
-        let bp = chunk.blueprint.as_ref()?;
-        let next_idx = chunk.mutated_count + 1;
-        let (rewritten, note) = mutate_chunk_behind_back(bp, target_coord, next_idx, self.seed);
         chunk.blueprint = Some(rewritten);
         chunk.mutated_count = next_idx;
         chunk.last_mutation_note = Some(note.clone());
@@ -306,29 +348,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requests_frontier_chunks_and_weaves_to_settled() {
-        let mut director = DreamDirector::new(123, Difficulty::Lucid);
+    fn reconciles_doorways_with_origin_so_no_wall_blocks_open_door() {
+        let arch = SubjectArchive::default();
+        let mut director =
+            DreamDirector::new(123, Difficulty::Lucid, Language::English, arch.clone());
         let out = director.tick(0.1, [0.0, 0.0], [0.0, -1.0], false);
         assert!(!out.chunks_to_generate.is_empty());
 
-        let target = out.chunks_to_generate[0];
-        let bp = generate_procedural_chunk(target, 123, Difficulty::Lucid);
-        director.complete_chunk_generation(target, bp);
-        assert!(matches!(
-            director.chunks[&target].lifecycle,
-            ChunkLifecycle::Weaving { .. }
-        ));
-
-        for _ in 0..40 {
-            director.tick(0.1, [0.0, 0.0], [0.0, -1.0], false);
-        }
-        assert_eq!(director.chunks[&target].lifecycle, ChunkLifecycle::Settled);
+        let north = ChunkCoord::new(0, -1);
+        director.chunks.entry(north).or_insert(ManagedChunk {
+            coord: north,
+            lifecycle: ChunkLifecycle::Pending,
+            blueprint: None,
+            mutated_count: 0,
+            last_mutation_note: None,
+            dirty_render: true,
+            requested_at_secs: 0.0,
+            loop_triggered: false,
+        });
+        let mut bp =
+            generate_procedural_chunk(north, 123, Difficulty::Lucid, 0, Language::English, &arch);
+        bp.doors.south = false;
+        director.complete_chunk_generation(north, bp);
+        // Origin (0,0) has doors.north == true, so (0,-1).doors.south MUST be forced true!
+        assert!(director.chunks[&north].blueprint.as_ref().unwrap().doors.south);
     }
 
     #[test]
     fn sprinting_into_ungenerated_chunk_triggers_void_breach() {
-        let mut director = DreamDirector::new(99, Difficulty::Lucid);
-        // Sprint far ahead into an ungenerated coordinate before AI returns it.
+        let mut director = DreamDirector::new(
+            99,
+            Difficulty::Lucid,
+            Language::Chinese,
+            SubjectArchive::default(),
+        );
         let mut breached = false;
         for _ in 0..10 {
             let out = director.tick(0.1, [0.0, -36.0], [0.0, -1.0], true);
@@ -342,25 +395,31 @@ mod tests {
 
     #[test]
     fn mutates_settled_chunk_behind_player_view() {
-        let mut director = DreamDirector::new(55, Difficulty::Liminal);
+        let arch = SubjectArchive::default();
+        let mut director =
+            DreamDirector::new(55, Difficulty::Liminal, Language::English, arch.clone());
         let back_coord = ChunkCoord::new(0, 1);
+        let bp = generate_procedural_chunk(
+            back_coord,
+            55,
+            Difficulty::Liminal,
+            2,
+            Language::English,
+            &arch,
+        );
         director.chunks.insert(
             back_coord,
             ManagedChunk {
                 coord: back_coord,
                 lifecycle: ChunkLifecycle::Settled,
-                blueprint: Some(generate_procedural_chunk(
-                    back_coord,
-                    55,
-                    Difficulty::Liminal,
-                )),
+                blueprint: Some(bp),
                 mutated_count: 0,
                 last_mutation_note: None,
                 dirty_render: false,
                 requested_at_secs: 0.0,
+                loop_triggered: false,
             },
         );
-        // Player at origin facing -Z (north); chunk (0, 1) is directly behind at +Z.
         let mutated = director.force_backlash_mutation([0.0, 0.0], [0.0, -1.0]);
         assert!(mutated.is_some());
         assert_eq!(director.chunks[&back_coord].mutated_count, 1);

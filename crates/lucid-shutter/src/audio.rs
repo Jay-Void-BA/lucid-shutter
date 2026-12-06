@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 
-/// Procedurally synthesized one-shot WAV sound effects (zero binary asset files in repo).
+/// Procedurally synthesized one-shot WAV sound effects (zero binary audio files in repo).
 #[derive(Resource)]
 pub struct ProceduralSfx {
     pub shutter: Handle<AudioSource>,
@@ -11,6 +11,8 @@ pub struct ProceduralSfx {
     pub backlash: Handle<AudioSource>,
     pub heartbeat: Handle<AudioSource>,
     pub awaken: Handle<AudioSource>,
+    pub intercom: Handle<AudioSource>,
+    pub spatial_fold: Handle<AudioSource>,
     pub heartbeat_timer: f32,
 }
 
@@ -30,6 +32,12 @@ pub fn setup_procedural_sfx(mut commands: Commands, mut sources: ResMut<Assets<A
     let awaken = sources.add(AudioSource {
         bytes: Arc::from(build_awaken_wav()),
     });
+    let intercom = sources.add(AudioSource {
+        bytes: Arc::from(build_intercom_wav()),
+    });
+    let spatial_fold = sources.add(AudioSource {
+        bytes: Arc::from(build_spatial_fold_wav()),
+    });
 
     commands.insert_resource(ProceduralSfx {
         shutter,
@@ -37,6 +45,8 @@ pub fn setup_procedural_sfx(mut commands: Commands, mut sources: ResMut<Assets<A
         backlash,
         heartbeat,
         awaken,
+        intercom,
+        spatial_fold,
         heartbeat_timer: 0.0,
     });
 }
@@ -46,8 +56,7 @@ pub fn play_sfx(commands: &mut Commands, handle: Handle<AudioSource>) {
 }
 
 fn encode_mono_wav(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
-    let num_samples = samples.len();
-    let data_bytes = (num_samples * 2) as u32;
+    let data_bytes = (samples.len() * 2) as u32;
     let file_size = 36 + data_bytes;
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
     wav.extend_from_slice(b"RIFF");
@@ -154,6 +163,48 @@ fn build_awaken_wav() -> Vec<u8> {
             + (TAU * 554.37 * t).sin() * 0.8
             + (TAU * 659.25 * t).sin() * 0.7;
         out.push(chord * 0.18 * attack * decay);
+    }
+    encode_mono_wav(sr, &out)
+}
+
+/// Clinical Aperture/SOMNA-LABS two-tone intercom chime + faint robotic voice cadence.
+fn build_intercom_wav() -> Vec<u8> {
+    let sr = 22_050;
+    let n = (sr as f32 * 0.46) as usize;
+    let mut out = Vec::with_capacity(n);
+    let mut noise: u32 = 0x9E37_79B9;
+    for i in 0..n {
+        let t = i as f32 / sr as f32;
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let static_crackle = (((noise >> 16) as f32 / 32768.0) - 1.0) * 0.06;
+        let tone = if t < 0.14 {
+            (TAU * 740.0 * t).sin() * (-t * 14.0).exp()
+        } else if t < 0.28 {
+            let t2 = t - 0.14;
+            (TAU * 554.37 * t2).sin() * (-t2 * 12.0).exp()
+        } else {
+            // Subtle synthetic formant bleep evoking A.R.I.A.'s intercom vocal cue.
+            let t3 = t - 0.28;
+            let mod_f = 240.0 + (t3 * 45.0).sin() * 45.0;
+            (TAU * mod_f * t3).sin() * (-t3 * 9.0).exp() * 0.55
+        };
+        out.push((tone * 0.34 + static_crackle * (-t * 4.0).exp()).clamp(-0.9, 0.9));
+    }
+    encode_mono_wav(sr, &out)
+}
+
+/// Uncanny low-frequency phase-shift whoosh when Non-Euclidean spatial folding occurs.
+fn build_spatial_fold_wav() -> Vec<u8> {
+    let sr = 22_050;
+    let n = (sr as f32 * 0.52) as usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / sr as f32;
+        let env = (t / 0.08).min(1.0) * (-t * 4.8).exp();
+        let sweep = 180.0 - t * 140.0;
+        let s1 = (TAU * sweep * t).sin();
+        let s2 = (TAU * (sweep * 1.503) * t).sin() * 0.55;
+        out.push((s1 + s2) * env * 0.36);
     }
     encode_mono_wav(sr, &out)
 }

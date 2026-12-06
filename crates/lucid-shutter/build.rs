@@ -1,0 +1,20 @@
+use std::path::Path;
+
+fn main() {
+    println!("cargo:rustc-check-cfg=cfg(has_embedded_cjk_font)");
+    println!("cargo:rerun-if-changed=assets/fonts/cjk.ttf");
+    println!("cargo:rerun-if-changed=../../assets/icon.ico");
+
+    if Path::new("assets/fonts/cjk.ttf").exists() {
+        println!("cargo:rustc-cfg=has_embedded_cjk_font");
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if Path::new("../../assets/icon.ico").exists() {
+            let mut res = winres::WindowsResource::new();
+            res.set_icon("../../assets/icon.ico");
+            res.compile().expect("failed to embed Windows icon resource");
+        }
+    }
+}

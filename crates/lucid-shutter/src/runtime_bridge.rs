@@ -12,8 +12,11 @@ use dream_core::auth::pkce::{
 };
 use dream_core::auth::{OAuthConfig, OAuthPreset, PlayerAiConfig};
 use dream_core::blueprint::{ChunkBlueprint, ChunkCoord};
-use dream_core::flaw::CaptureTargetSnapshot;
+use dream_core::flaw::{CaptureTargetSnapshot, FlawCategory};
 use dream_core::logging::{log_event, LogLevel};
+use dream_core::narrative::{
+    evaluate_talkback_offline, offline_flaw_reaction, NarrativeState, OverseerReply, SubjectArchive,
+};
 use dream_core::procedural::generate_procedural_chunk;
 use dream_core::Difficulty;
 
@@ -30,6 +33,10 @@ pub enum AsyncEvent {
     JudgeVerdict {
         snapshot: CaptureTargetSnapshot,
         verdict: Result<AiVerdict, String>,
+    },
+    OverseerBroadcast {
+        reply: OverseerReply,
+        from_talkback: bool,
     },
     OAuthStatus(String),
     OAuthDevicePrompt {
@@ -78,9 +85,7 @@ impl RuntimeBridge {
         events
     }
 
-    /// Dispatch asynchronous chunk generation (external AI when ready, or realistic-latency
-    /// procedural dream weaving when offline so players can still catch weaving seams or
-    /// sprint past generation to trigger Void Breach!).
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_chunk_generation(
         &self,
         cfg: PlayerAiConfig,
@@ -88,12 +93,18 @@ impl RuntimeBridge {
         neighbors: String,
         seed: u64,
         difficulty: Difficulty,
+        act: u8,
+        subject_number: u32,
+        archive: SubjectArchive,
     ) {
         let tx = self.tx.clone();
         let ai = self.ai.clone();
         self.runtime.spawn(async move {
             if cfg.is_external_ai_ready() {
-                match ai.generate_chunk(&cfg, coord, &neighbors, difficulty).await {
+                match ai
+                    .generate_chunk(&cfg, coord, &neighbors, difficulty, act, subject_number)
+                    .await
+                {
                     Ok(blueprint) => {
                         let _ = tx.send(AsyncEvent::ChunkReady { coord, blueprint });
                     }
@@ -105,21 +116,19 @@ impl RuntimeBridge {
                     }
                 }
             } else {
-                // Simulate realistic AI generation delay in offline mode so both
-                // mid-weave photography and outrunning the dreamer remain authentically playable.
                 let delay_ms = match difficulty {
                     Difficulty::Lucid => 950,
-                    Difficulty::Liminal => 700,
-                    Difficulty::Abyss => 480,
+                    Difficulty::Liminal => 720,
+                    Difficulty::Abyss => 500,
                 };
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                let blueprint = generate_procedural_chunk(coord, seed, difficulty);
+                let blueprint =
+                    generate_procedural_chunk(coord, seed, difficulty, act, cfg.language, &archive);
                 let _ = tx.send(AsyncEvent::ChunkReady { coord, blueprint });
             }
         });
     }
 
-    /// Dispatch an async AI Judge evaluation (multimodal screenshot or structured text).
     pub fn spawn_ai_judge(&self, cfg: PlayerAiConfig, snapshot: CaptureTargetSnapshot) {
         let tx = self.tx.clone();
         let ai = self.ai.clone();
@@ -132,7 +141,99 @@ impl RuntimeBridge {
         });
     }
 
-    /// Start OAuth 2.0 login (Device Flow for GitHub Models, or PKCE + loopback for others).
+    /// Ask A.R.I.A. to react dynamically to a newly proven flaw (external AI or offline persona).
+    pub fn spawn_overseer_flaw_reaction(
+        &self,
+        cfg: PlayerAiConfig,
+        subject_number: u32,
+        act: u8,
+        instability: f32,
+        category: FlawCategory,
+        flaw_title: String,
+    ) {
+        let tx = self.tx.clone();
+        let ai = self.ai.clone();
+        let lang = cfg.language;
+        self.runtime.spawn(async move {
+            let reply = if cfg.is_external_ai_ready() {
+                match ai
+                    .overseer_react_flaw(
+                        &cfg,
+                        subject_number,
+                        act,
+                        instability,
+                        category,
+                        &flaw_title,
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        log_event(
+                            LogLevel::Warn,
+                            "aria",
+                            format!("AI reaction fallback: {err}"),
+                        );
+                        offline_flaw_reaction(act, category, subject_number, lang)
+                    }
+                }
+            } else {
+                offline_flaw_reaction(act, category, subject_number, lang)
+            };
+            let _ = tx.send(AsyncEvent::OverseerBroadcast {
+                reply,
+                from_talkback: false,
+            });
+        });
+    }
+
+    /// Send a player intercom talk-back message to A.R.I.A. (external AI or offline heuristic).
+    pub fn spawn_overseer_talkback(
+        &self,
+        cfg: PlayerAiConfig,
+        narrative: NarrativeState,
+        heart_rate_bpm: f32,
+        player_message: String,
+    ) {
+        let tx = self.tx.clone();
+        let ai = self.ai.clone();
+        let lang = cfg.language;
+        self.runtime.spawn(async move {
+            let reply = if cfg.is_external_ai_ready() {
+                let hist = narrative.compact_history_summary();
+                match ai
+                    .overseer_talkback(
+                        &cfg,
+                        narrative.subject_number,
+                        narrative.act,
+                        narrative.instability,
+                        heart_rate_bpm,
+                        &hist,
+                        &player_message,
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        log_event(
+                            LogLevel::Warn,
+                            "aria",
+                            format!("AI talkback fallback: {err}"),
+                        );
+                        evaluate_talkback_offline(&narrative, &player_message, lang)
+                    }
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(280)).await;
+                evaluate_talkback_offline(&narrative, &player_message, lang)
+            };
+            let _ = tx.send(AsyncEvent::OverseerBroadcast {
+                reply,
+                from_talkback: true,
+            });
+        });
+    }
+
     pub fn spawn_oauth_login(&self, oauth_cfg: OAuthConfig) {
         let tx = self.tx.clone();
         let client = self.ai.http_client().clone();
@@ -210,7 +311,7 @@ impl RuntimeBridge {
             )));
         } else {
             let _ = tx.send(AsyncEvent::OAuthStatus(format!(
-                "Open auth URL in browser, then paste callback code below: {}",
+                "Open URL then paste callback code: {}",
                 session.authorize_url
             )));
         }
@@ -252,14 +353,13 @@ impl RuntimeBridge {
                 Err(err) => {
                     log_event(LogLevel::Warn, "oauth", &err);
                     let _ = tx.send(AsyncEvent::OAuthStatus(format!(
-                        "Loopback skipped/timed out ({err}). You can paste code manually."
+                        "Loopback ended ({err}). You can paste callback code manually."
                     )));
                 }
             }
         });
     }
 
-    /// Complete PKCE manually from a pasted callback URL or code (ideal for Android/iOS).
     pub fn spawn_manual_pkce_exchange(&self, oauth_cfg: OAuthConfig, raw_input: String) {
         let tx = self.tx.clone();
         let client = self.ai.http_client().clone();

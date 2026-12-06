@@ -4,67 +4,109 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::blueprint::{
-    AnomalyKind, ChunkBlueprint, ChunkCoord, DoorMask, PropKind, PropSpec, RoomTheme,
+    AnomalyKind, ChunkBlueprint, ChunkCoord, DoorMask, NonEuclideanEffect, PropKind, PropSpec,
+    RoomTheme,
 };
+use crate::narrative::{Language, SubjectArchive};
 use crate::Difficulty;
 
-const SEMANTIC_PLAQUES: &[(&str, &str)] = &[
+const SEMANTIC_PLAQUES_EN: &[(&str, &str)] = &[
     (
-        "POOL DEPTH: -4.2 METERS (UPWARD)",
+        "SOMNA-LABS POOL DEPTH: -4.2M (UPWARD)",
         "Negative pool depth pointing upward defies physics",
     ),
     (
-        "FLOOR 3.5 — DO NOT COUNT THE TILES",
-        "Fractional floor number and dream-logic warning",
+        "SECTOR 3.5 — DO NOT COUNT THE CEILING TILES",
+        "Fractional floor and uncanny dream directive",
     ),
     (
-        "CALENDAR: TUESDAY, FEB 30",
+        "CALIBRATION DATE: TUESDAY, FEBRUARY 30",
         "February 30 does not exist in reality",
     ),
     (
-        "EMERGENCY EXIT: ALWAYS BEHIND YOU",
-        "Self-referential exit sign impossible in a real building",
+        "EMERGENCY EXIT: ALWAYS DIRECTLY BEHIND YOU",
+        "Self-referential exit sign impossible in real buildings",
     ),
     (
-        "GRAVITY SCHEDULED FOR MAINTENANCE 25:00",
-        "25:00 time and scheduled gravity maintenance",
+        "NOTICE: GRAVITY MAINTENANCE AT 25:00",
+        "25:00 timestamp and scheduled gravity maintenance",
     ),
     (
         "ROOM 404: FOUR CORNERS, THREE WALLS",
-        "Geometric contradiction printed on room plaque",
+        "Geometric contradiction printed on plaque",
     ),
     (
-        "WATER TEMPERATURE: DRY",
-        "Water cannot have a temperature of 'dry'",
+        "POOL WATER TEMPERATURE: COMPLETELY DRY",
+        "Water cannot have a temperature of dry",
     ),
     (
-        "ELEVATOR TO BASEMENT +9",
-        "Positive ninth floor labeled as a basement",
+        "STAIRS OUT OF ORDER — PLEASE FALL UPWARD",
+        "Sign instructs subjects to fall upward",
     ),
     (
-        "NO REFLECTIONS AFTER MIDNIGHT",
-        "Uncanny dream rule posted as facility policy",
-    ),
-    (
-        "STAIRS OUT OF ORDER — PLEASE FALL UP",
-        "Instruction to fall upward violates common sense",
+        "SUBJECT REMINDER: YOUR SHADOW IS OPTIONAL",
+        "Clinical waiver dismissing basic optics",
     ),
 ];
 
-const NORMAL_PLAQUES: &[&str] = &[
-    "SECTOR B — QUIET ZONE",
-    "POOL DECK — NO RUNNING",
-    "CORRIDOR 04 — NORTH WING",
-    "MAINTENANCE ACCESS ONLY",
-    "ATRIUM LEVEL 02",
+const SEMANTIC_PLAQUES_ZH: &[(&str, &str)] = &[
+    ("SOMNA-LABS 水深：-4.2 米（向上）", "负水深且标注向上，违背常识"),
+    ("3.5 层走廊 —— 严禁清点吊顶瓷砖数量", "不存在的小数楼层与梦境规则警告"),
+    ("校准日期：星期二 2 月 30 日", "现实中不存在 2 月 30 日"),
+    ("紧急出口：始终位于您的正后方", "自相矛盾的非欧出口标识"),
+    ("公告：重力系统将于 25:00 例行维护", "不存在的 25:00 与荒诞重力维护"),
+    ("404 室说明：本房间包含四个墙角与三面墙", "几何逻辑矛盾的门牌说明"),
+    ("泳池水温监测：绝对干燥", "水温不可能是“干燥”"),
+    ("楼梯故障 —— 请受试者自行向上坠落", "违背重力的荒诞安全指引"),
+    ("疗程提示：受试者的影子属于可选渲染项", "暴露模拟本质的荒诞告示"),
 ];
 
-const AMBIENT_NOTES: &[&str] = &[
-    "Warm chlorine air hangs beneath pale ceiling panels.",
-    "A faint 60Hz ballast buzz vibrates through the empty hall.",
-    "Footsteps echo slightly longer than the room should allow.",
-    "Dry fluorescent light washes over spotless linoleum.",
-    "Soft fog pools along the far doorway thresholds.",
+const NORMAL_PLAQUES_EN: &[&str] = &[
+    "SOMNA-LABS — QUIET THERAPY ZONE",
+    "POOL DECK B — NO RUNNING",
+    "LEVEL 0 CORRIDOR — AUTHORIZED STAFF ONLY",
+    "OBSERVATION WING 04 — KEEP CALM",
+    "CALIBRATION HALL — FOLLOW FLOOR ARROWS",
+    "WATER FILTRATION ACTIVE — 26 C",
+];
+
+const NORMAL_PLAQUES_ZH: &[&str] = &[
+    "SOMNA-LABS —— 静音校准疗程区",
+    "B 区池廊 —— 地面湿滑请勿奔跑",
+    "0 层回廊 —— 仅限设施校准人员通行",
+    "04 号观察翼 —— 请保持呼吸平稳",
+    "校准通道 —— 沿指示方向前进",
+    "循环水过滤运行中 —— 水温 26℃",
+];
+
+const TERMINAL_LOGS_EN: &[&str] = &[
+    "LOG #039: Subject claimed chairs moved when blinking. Increased fog density +12%.",
+    "LOG #041: Drywall breach in Sector 2. Subject reached maintenance conduits. Archived.",
+    "SYS_ERR: Memory snapshot #042 diverges from baseline patient file by 14.8%.",
+    "MEMO: Remind A.R.I.A. not to tell iterations how many predecessors failed.",
+];
+
+const TERMINAL_LOGS_ZH: &[&str] = &[
+    "日志 #039：受试者声称眨眼时椅子移动了。已将雾气浓度上调 12%。",
+    "日志 #041：2 区石膏墙剥落，受试者闯入维护通道。已执行归档收容。",
+    "系统异常：内存快照 #042 与原始病历基线偏差已达 14.8%。",
+    "内部备忘：提醒 A.R.I.A. 切勿向当前迭代透露此前已有 41 次失败记录。",
+];
+
+const AMBIENT_NOTES_EN: &[&str] = &[
+    "Warm chlorine mist drifts across spotless ceramic tiles.",
+    "An endless 60Hz fluorescent ballast buzz presses against your ears.",
+    "Damp yellow carpet muffles every footstep in the labyrinth.",
+    "Behind the clinical plaster, faint server fans hum in the dark.",
+    "Shallow pool water ripples even though no air is moving.",
+];
+
+const AMBIENT_NOTES_ZH: &[&str] = &[
+    "温热的氯气薄雾正掠过一尘不染的白色瓷砖。",
+    "无尽的 60Hz 荧光灯镇流器嗡鸣紧贴耳膜回荡。",
+    "潮湿发黄的商用霉味地毯吞没了你的每一步脚步声。",
+    "洁白石膏墙的背后，隐约传来机房风扇低沉的轰鸣。",
+    "明明毫无微风，浅池里的水面却仍在微微荡漾。",
 ];
 
 fn hash_coord(seed: u64, coord: ChunkCoord, salt: u64) -> u64 {
@@ -75,39 +117,33 @@ fn hash_coord(seed: u64, coord: ChunkCoord, salt: u64) -> u64 {
     h ^ (h >> 31)
 }
 
-/// Generate a complete, playable liminal room blueprint offline (used for No-Key mode,
-/// network fallback, and deterministic CI tests).
+/// Generate a rich Backrooms / Poolrooms / SOMNA-LABS chunk offline with heightened search
+/// difficulty (decoys, hidden placements, act-driven backstage peeling, and Non-Euclidean traps).
 pub fn generate_procedural_chunk(
     coord: ChunkCoord,
     seed: u64,
     difficulty: Difficulty,
+    act: u8,
+    lang: Language,
+    archive: &SubjectArchive,
 ) -> ChunkBlueprint {
-    let mut rng = StdRng::seed_from_u64(hash_coord(seed, coord, 1));
+    let mut rng = StdRng::seed_from_u64(hash_coord(seed, coord, 1 + act as u64 * 13));
     let is_origin = coord.x == 0 && coord.z == 0;
 
-    let themes = [
-        RoomTheme::Poolroom,
-        RoomTheme::FluorescentHall,
-        RoomTheme::Stairwell,
-        RoomTheme::OfficeLobby,
-        RoomTheme::CheckeredAtrium,
-        RoomTheme::FogCourtyard,
-    ];
     let theme = if is_origin {
         RoomTheme::Poolroom
     } else {
-        themes[rng.gen_range(0..themes.len())]
+        pick_act_theme(&mut rng, act)
     };
 
-    // Keep corridors open and navigable so players can explore and sprint freely.
     let doors = if is_origin {
         DoorMask::default()
     } else {
         let mut mask = DoorMask {
-            north: rng.gen_bool(0.85),
-            south: rng.gen_bool(0.85),
-            east: rng.gen_bool(0.80),
-            west: rng.gen_bool(0.80),
+            north: rng.gen_bool(0.78),
+            south: rng.gen_bool(0.78),
+            east: rng.gen_bool(0.74),
+            west: rng.gen_bool(0.74),
         };
         if !mask.north && !mask.south {
             mask.north = true;
@@ -120,32 +156,45 @@ pub fn generate_procedural_chunk(
     };
 
     let light_rgb = match theme {
-        RoomTheme::Poolroom => [0.88, 0.96, 1.0],
-        RoomTheme::FluorescentHall => [1.0, 0.96, 0.84],
-        RoomTheme::Stairwell => [0.90, 0.92, 0.96],
-        RoomTheme::OfficeLobby => [0.95, 0.97, 0.91],
-        RoomTheme::CheckeredAtrium => [0.98, 0.95, 0.90],
-        RoomTheme::FogCourtyard => [0.86, 0.92, 0.95],
+        RoomTheme::Poolroom => [0.86, 0.97, 1.0],
+        RoomTheme::FluorescentHall => [1.0, 0.94, 0.72],
+        RoomTheme::Stairwell => [0.84, 0.88, 0.94],
+        RoomTheme::OfficeLobby => [0.94, 0.97, 0.92],
+        RoomTheme::CheckeredAtrium => [0.98, 0.95, 0.88],
+        RoomTheme::FogCourtyard => [0.84, 0.93, 0.96],
+        RoomTheme::BackstageMaintenance => [0.98, 0.80, 0.54],
+        RoomTheme::ServerCore => [0.96, 0.42, 0.42],
     };
 
     let mut props = Vec::new();
+    let mut non_euclidean = NonEuclideanEffect::None;
 
-    // Base structural liminal props.
-    props.push(PropSpec {
-        id: format!("pillar_{}_{}", coord.x, coord.z),
-        kind: PropKind::Pillar,
-        pos: [rng.gen_range(-3.5..-1.8), 0.0, rng.gen_range(-3.5..-1.8)],
-        rot_y: 0.0,
-        scale: 1.0,
-        text: None,
-        anomaly: AnomalyKind::None,
-        flaw_hint: None,
-    });
+    // Backrooms / Poolrooms structural pillars & alcoves that create sightline occlusion!
+    let pillar_positions = if theme == RoomTheme::FluorescentHall {
+        vec![
+            [rng.gen_range(-3.6..-1.8), 0.0, rng.gen_range(-3.6..-1.8)],
+            [rng.gen_range(1.8..3.6), 0.0, rng.gen_range(1.6..3.6)],
+        ]
+    } else {
+        vec![[rng.gen_range(-3.5..-2.0), 0.0, rng.gen_range(-3.5..-2.0)]]
+    };
+    for (i, pos) in pillar_positions.into_iter().enumerate() {
+        props.push(PropSpec {
+            id: format!("pillar_{}_{}_{i}", coord.x, coord.z),
+            kind: PropKind::Pillar,
+            pos,
+            rot_y: 0.0,
+            scale: 1.0,
+            text: None,
+            anomaly: AnomalyKind::None,
+            flaw_hint: None,
+        });
+    }
 
     props.push(PropSpec {
         id: format!("light_{}_{}", coord.x, coord.z),
         kind: PropKind::CeilingLight,
-        pos: [0.0, 3.55, 0.0],
+        pos: [0.0, 3.62, 0.0],
         rot_y: 0.0,
         scale: 1.0,
         text: None,
@@ -154,14 +203,21 @@ pub fn generate_procedural_chunk(
     });
 
     if is_origin {
-        // Safe starting room with a readable welcome plaque and clear sightlines.
+        let welcome = match lang {
+            Language::Chinese => {
+                "SOMNA-LABS 00 号池厅 —— 举起相机检查环境，按 T 键可回应 A.R.I.A."
+            }
+            Language::English => {
+                "SOMNA-LABS POOL SUITE 00 — RAISE CAMERA TO INSPECT, PRESS T TO REPLY TO A.R.I.A."
+            }
+        };
         props.push(PropSpec {
             id: "origin_plaque".to_string(),
             kind: PropKind::Plaque,
-            pos: [2.8, 1.7, -4.4],
+            pos: [2.8, 1.75, -4.45],
             rot_y: 0.0,
             scale: 1.0,
-            text: Some("SECTOR 00 — RAISE CAMERA TO INSPECT ANOMALIES".to_string()),
+            text: Some(welcome.to_string()),
             anomaly: AnomalyKind::None,
             flaw_hint: None,
         });
@@ -176,170 +232,463 @@ pub fn generate_procedural_chunk(
             flaw_hint: None,
         });
     } else {
-        // Add normal atmospheric props.
-        let normal_plaque = NORMAL_PLAQUES[rng.gen_range(0..NORMAL_PLAQUES.len())];
-        props.push(PropSpec {
-            id: format!("sign_{}_{}", coord.x, coord.z),
-            kind: PropKind::Plaque,
-            pos: [-2.6, 1.75, -4.45],
-            rot_y: 0.0,
-            scale: 1.0,
-            text: Some(normal_plaque.to_string()),
-            anomaly: AnomalyKind::None,
-            flaw_hint: None,
-        });
-
-        let extra_kind = match theme {
-            RoomTheme::Poolroom => PropKind::PoolLadder,
-            RoomTheme::OfficeLobby => PropKind::Desk,
-            RoomTheme::CheckeredAtrium => PropKind::PlantPot,
-            _ => PropKind::Chair,
+        // Spawn believable NORMAL decoy props so offline searching requires genuine observation!
+        let normal_plaques = match lang {
+            Language::Chinese => NORMAL_PLAQUES_ZH,
+            Language::English => NORMAL_PLAQUES_EN,
         };
-        props.push(PropSpec {
-            id: format!("decor_{}_{}", coord.x, coord.z),
-            kind: extra_kind,
-            pos: [rng.gen_range(1.6..3.6), 0.0, rng.gen_range(1.2..3.4)],
-            rot_y: rng.gen_range(0.0..TAU),
-            scale: 1.0,
-            text: None,
-            anomaly: AnomalyKind::None,
-            flaw_hint: None,
-        });
+        if rng.gen_bool(0.65) {
+            let txt = normal_plaques[rng.gen_range(0..normal_plaques.len())];
+            props.push(PropSpec {
+                id: format!("sign_{}_{}", coord.x, coord.z),
+                kind: PropKind::Plaque,
+                pos: [-2.8, 1.75, -4.48],
+                rot_y: 0.0,
+                scale: 1.0,
+                text: Some(txt.to_string()),
+                anomaly: AnomalyKind::None,
+                flaw_hint: None,
+            });
+        }
+        // Normal clockwise clock decoy (~35% chance) so players must actually watch hand direction!
+        if rng.gen_bool(0.35) {
+            props.push(PropSpec {
+                id: format!("decoy_clock_{}_{}", coord.x, coord.z),
+                kind: PropKind::WallClock,
+                pos: [-2.2, 2.35, 4.48],
+                rot_y: PI,
+                scale: 1.0,
+                text: None,
+                anomaly: AnomalyKind::None,
+                flaw_hint: None,
+            });
+        }
 
-        // Plant a dream flaw based on difficulty cadence (~75% Easy, ~65% Normal, ~55% Hard).
+        // Theme-specific rich environmental storytelling props
+        match theme {
+            RoomTheme::BackstageMaintenance | RoomTheme::ServerCore => {
+                let logs = match lang {
+                    Language::Chinese => TERMINAL_LOGS_ZH,
+                    Language::English => TERMINAL_LOGS_EN,
+                };
+                props.push(PropSpec {
+                    id: format!("term_{}_{}", coord.x, coord.z),
+                    kind: PropKind::Terminal,
+                    pos: [3.2, 0.0, -2.6],
+                    rot_y: -0.6,
+                    scale: 1.0,
+                    text: Some(logs[rng.gen_range(0..logs.len())].to_string()),
+                    anomaly: AnomalyKind::None,
+                    flaw_hint: None,
+                });
+                props.push(PropSpec {
+                    id: format!("rack_{}_{}", coord.x, coord.z),
+                    kind: PropKind::ServerRack,
+                    pos: [-3.4, 0.0, 2.4],
+                    rot_y: FRAC_PI_2,
+                    scale: 1.0,
+                    text: None,
+                    anomaly: AnomalyKind::None,
+                    flaw_hint: None,
+                });
+                // Previous subject scrawled graffiti (including player's own archived #042!)
+                let note_idx = (coord.x.unsigned_abs() + coord.z.unsigned_abs()) as usize;
+                props.push(PropSpec {
+                    id: format!("graffiti_{}_{}", coord.x, coord.z),
+                    kind: PropKind::Graffiti,
+                    pos: [3.4, 1.55, 4.45],
+                    rot_y: PI,
+                    scale: 1.0,
+                    text: Some(archive.note_for(note_idx, lang)),
+                    anomaly: AnomalyKind::None,
+                    flaw_hint: None,
+                });
+            }
+            RoomTheme::Poolroom => {
+                props.push(PropSpec {
+                    id: format!("ladder_{}_{}", coord.x, coord.z),
+                    kind: PropKind::PoolLadder,
+                    pos: [rng.gen_range(2.2..3.8), 0.0, rng.gen_range(1.5..3.4)],
+                    rot_y: rng.gen_range(0.0..TAU),
+                    scale: 1.0,
+                    text: None,
+                    anomaly: AnomalyKind::None,
+                    flaw_hint: None,
+                });
+            }
+            RoomTheme::OfficeLobby => {
+                props.push(PropSpec {
+                    id: format!("desk_{}_{}", coord.x, coord.z),
+                    kind: PropKind::Desk,
+                    pos: [2.4, 0.0, 2.1],
+                    rot_y: 0.3,
+                    scale: 1.0,
+                    text: None,
+                    anomaly: AnomalyKind::None,
+                    flaw_hint: None,
+                });
+            }
+            _ => {
+                props.push(PropSpec {
+                    id: format!("decor_{}_{}", coord.x, coord.z),
+                    kind: if rng.gen_bool(0.5) {
+                        PropKind::Chair
+                    } else {
+                        PropKind::PlantPot
+                    },
+                    pos: [rng.gen_range(1.9..3.8), 0.0, rng.gen_range(1.6..3.6)],
+                    rot_y: rng.gen_range(0.0..TAU),
+                    scale: 1.0,
+                    text: None,
+                    anomaly: AnomalyKind::None,
+                    flaw_hint: None,
+                });
+            }
+        }
+
+        // Act 2+ occasional predecessor graffiti tucked in dark corners of normal rooms too!
+        if act >= 2
+            && !matches!(
+                theme,
+                RoomTheme::BackstageMaintenance | RoomTheme::ServerCore
+            )
+            && rng.gen_bool(0.32)
+        {
+            let idx = (coord.x.unsigned_abs() * 3 + coord.z.unsigned_abs()) as usize;
+            props.push(PropSpec {
+                id: format!("corner_note_{}_{}", coord.x, coord.z),
+                kind: PropKind::Graffiti,
+                pos: [-3.6, 1.4, 4.46],
+                rot_y: PI,
+                scale: 0.9,
+                text: Some(archive.note_for(idx, lang)),
+                anomaly: AnomalyKind::None,
+                flaw_hint: None,
+            });
+        }
+
+        // Heightened offline search difficulty: flaws appear in fewer rooms & tuck into corners/alcoves!
         let flaw_chance = match difficulty {
-            Difficulty::Lucid => 0.78,
-            Difficulty::Liminal => 0.66,
-            Difficulty::Abyss => 0.56,
+            Difficulty::Lucid => 0.54,
+            Difficulty::Liminal => 0.42,
+            Difficulty::Abyss => 0.32,
         };
         if rng.gen_bool(flaw_chance) {
-            props.push(spawn_flaw_prop(&mut rng, coord, difficulty));
+            let (flaw_prop, ne_effect) = spawn_flaw_prop(&mut rng, coord, difficulty, act, lang);
+            non_euclidean = ne_effect;
+            props.push(flaw_prop);
         }
     }
 
-    let ambient_note = AMBIENT_NOTES[rng.gen_range(0..AMBIENT_NOTES.len())].to_string();
+    let notes = match lang {
+        Language::Chinese => AMBIENT_NOTES_ZH,
+        Language::English => AMBIENT_NOTES_EN,
+    };
+    let ambient_note = notes[rng.gen_range(0..notes.len())].to_string();
     let mut bp = ChunkBlueprint {
         theme,
         doors,
         light_rgb,
         fog_density: match difficulty {
-            Difficulty::Lucid => 0.032,
-            Difficulty::Liminal => 0.044,
-            Difficulty::Abyss => 0.058,
+            Difficulty::Lucid => 0.036,
+            Difficulty::Liminal => 0.048,
+            Difficulty::Abyss => 0.062,
         },
         ambient_note,
+        non_euclidean,
         props,
     };
     bp.sanitize();
     bp
 }
 
-fn spawn_flaw_prop(rng: &mut StdRng, coord: ChunkCoord, difficulty: Difficulty) -> PropSpec {
-    // Abyss favors subtler semantic/clock flaws; Lucid favors unmistakable physical anomalies.
+fn pick_act_theme(rng: &mut StdRng, act: u8) -> RoomTheme {
     let roll: f32 = rng.gen();
-    let semantic_cut = match difficulty {
-        Difficulty::Lucid => 0.28,
-        Difficulty::Liminal => 0.42,
-        Difficulty::Abyss => 0.58,
-    };
-
-    if roll < semantic_cut {
-        let (text, hint) = SEMANTIC_PLAQUES[rng.gen_range(0..SEMANTIC_PLAQUES.len())];
-        return PropSpec {
-            id: format!("flaw_plaque_{}_{}", coord.x, coord.z),
-            kind: PropKind::Plaque,
-            pos: [2.6, 1.75, -4.45],
-            rot_y: 0.0,
-            scale: 1.05,
-            text: Some(text.to_string()),
-            anomaly: AnomalyKind::SemanticPlaque,
-            flaw_hint: Some(hint.to_string()),
-        };
-    }
-
-    let pick = rng.gen_range(0..5);
-    match pick {
-        0 => PropSpec {
-            id: format!("flaw_float_{}_{}", coord.x, coord.z),
-            kind: PropKind::Chair,
-            pos: [rng.gen_range(-1.5..1.8), 1.85, rng.gen_range(-1.5..1.8)],
-            rot_y: 0.7,
-            scale: 1.0,
-            text: None,
-            anomaly: AnomalyKind::FloatingGravity,
-            flaw_hint: Some("Chair hovers in mid-air without support".to_string()),
-        },
-        1 => PropSpec {
-            id: format!("flaw_stairs_{}_{}", coord.x, coord.z),
-            kind: PropKind::Staircase,
-            pos: [2.4, 0.0, 0.0],
-            rot_y: FRAC_PI_2,
-            scale: 1.0,
-            text: None,
-            anomaly: AnomalyKind::CeilingStaircase,
-            flaw_hint: Some(
-                "Staircase terminates directly into solid concrete ceiling".to_string(),
-            ),
-        },
-        2 => PropSpec {
-            id: format!("flaw_clock_{}_{}", coord.x, coord.z),
-            kind: PropKind::WallClock,
-            pos: [0.0, 2.35, -4.5],
-            rot_y: 0.0,
-            scale: 1.15,
-            text: Some("CLOCK RUNNING BACKWARDS".to_string()),
-            anomaly: AnomalyKind::BackwardsClock,
-            flaw_hint: Some("Wall clock ticks counter-clockwise".to_string()),
-        },
-        3 => PropSpec {
-            id: format!("flaw_inverted_{}_{}", coord.x, coord.z),
-            kind: PropKind::Desk,
-            pos: [-1.8, 0.85, 2.0],
-            rot_y: 0.4,
-            scale: 1.0,
-            text: None,
-            anomaly: AnomalyKind::UpsideDownProp,
-            flaw_hint: Some("Office desk stands completely upside-down".to_string()),
-        },
-        _ => PropSpec {
-            id: format!("flaw_shadow_{}_{}", coord.x, coord.z),
-            kind: PropKind::Pillar,
-            pos: [1.6, 0.0, -1.6],
-            rot_y: 0.0,
-            scale: 1.0,
-            text: None,
-            anomaly: AnomalyKind::InvertedShadow,
-            flaw_hint: Some("Pillar casts a dark shadow toward the light source".to_string()),
-        },
+    match act {
+        0 | 1 => {
+            if roll < 0.38 {
+                RoomTheme::Poolroom
+            } else if roll < 0.72 {
+                RoomTheme::FluorescentHall
+            } else if roll < 0.88 {
+                RoomTheme::OfficeLobby
+            } else {
+                RoomTheme::CheckeredAtrium
+            }
+        }
+        2 | 3 => {
+            if roll < 0.32 {
+                RoomTheme::BackstageMaintenance
+            } else if roll < 0.56 {
+                RoomTheme::FluorescentHall
+            } else if roll < 0.78 {
+                RoomTheme::Poolroom
+            } else if roll < 0.90 {
+                RoomTheme::Stairwell
+            } else {
+                RoomTheme::FogCourtyard
+            }
+        }
+        _ => {
+            if roll < 0.34 {
+                RoomTheme::ServerCore
+            } else if roll < 0.62 {
+                RoomTheme::BackstageMaintenance
+            } else if roll < 0.82 {
+                RoomTheme::FluorescentHall
+            } else {
+                RoomTheme::Poolroom
+            }
+        }
     }
 }
 
-/// Apply an out-of-sight Non-Euclidean rewrite to an existing settled chunk behind the player.
+fn spawn_flaw_prop(
+    rng: &mut StdRng,
+    coord: ChunkCoord,
+    difficulty: Difficulty,
+    act: u8,
+    lang: Language,
+) -> (PropSpec, NonEuclideanEffect) {
+    let roll: f32 = rng.gen();
+    let semantic_cut = match difficulty {
+        Difficulty::Lucid => 0.25,
+        Difficulty::Liminal => 0.36,
+        Difficulty::Abyss => 0.48,
+    };
+
+    if roll < semantic_cut {
+        let table = match lang {
+            Language::Chinese => SEMANTIC_PLAQUES_ZH,
+            Language::English => SEMANTIC_PLAQUES_EN,
+        };
+        let (text, hint) = table[rng.gen_range(0..table.len())];
+        // Tuck plaques onto varied walls so players must scan all 4 sides of each room.
+        let wall_pick = rng.gen_range(0..3);
+        let (pos, rot_y) = match wall_pick {
+            0 => ([3.2, 1.75, -4.48], 0.0),
+            1 => ([4.48, 1.75, 2.2], -FRAC_PI_2),
+            _ => ([-4.48, 1.75, -2.4], FRAC_PI_2),
+        };
+        return (
+            PropSpec {
+                id: format!("flaw_plaque_{}_{}", coord.x, coord.z),
+                kind: PropKind::Plaque,
+                pos,
+                rot_y,
+                scale: 1.0,
+                text: Some(text.to_string()),
+                anomaly: AnomalyKind::SemanticPlaque,
+                flaw_hint: Some(hint.to_string()),
+            },
+            NonEuclideanEffect::None,
+        );
+    }
+
+    // Include eerie Non-Euclidean & Superliminal spatial flaws (more frequent from Act 1 onward!).
+    let max_pick = if act >= 1 { 9 } else { 7 };
+    let pick = rng.gen_range(0..max_pick);
+    match pick {
+        0 => (
+            PropSpec {
+                id: format!("flaw_float_{}_{}", coord.x, coord.z),
+                kind: PropKind::Chair,
+                pos: [rng.gen_range(-3.6..-1.8), 1.65, rng.gen_range(1.6..3.6)],
+                rot_y: 0.7,
+                scale: 1.0,
+                text: None,
+                anomaly: AnomalyKind::FloatingGravity,
+                flaw_hint: Some("Chair hovers in mid-air behind the partition".to_string()),
+            },
+            NonEuclideanEffect::None,
+        ),
+        1 => (
+            PropSpec {
+                id: format!("flaw_stairs_{}_{}", coord.x, coord.z),
+                kind: PropKind::Staircase,
+                pos: [3.0, 0.0, -0.5],
+                rot_y: FRAC_PI_2,
+                scale: 1.0,
+                text: None,
+                anomaly: AnomalyKind::CeilingStaircase,
+                flaw_hint: Some(
+                    "Staircase climbs straight into a solid concrete ceiling".to_string(),
+                ),
+            },
+            NonEuclideanEffect::None,
+        ),
+        2 => (
+            PropSpec {
+                id: format!("flaw_clock_{}_{}", coord.x, coord.z),
+                kind: PropKind::WallClock,
+                pos: [3.1, 2.45, -4.48],
+                rot_y: 0.0,
+                scale: 0.95,
+                text: None,
+                anomaly: AnomalyKind::BackwardsClock,
+                flaw_hint: Some("Wall clock hand quietly spins counter-clockwise".to_string()),
+            },
+            NonEuclideanEffect::None,
+        ),
+        3 => (
+            PropSpec {
+                id: format!("flaw_inverted_{}_{}", coord.x, coord.z),
+                kind: PropKind::Desk,
+                pos: [-2.8, 0.85, 2.8],
+                rot_y: 0.4,
+                scale: 1.0,
+                text: None,
+                anomaly: AnomalyKind::UpsideDownProp,
+                flaw_hint: Some("Facility desk rests completely upside-down".to_string()),
+            },
+            NonEuclideanEffect::None,
+        ),
+        4 => (
+            PropSpec {
+                id: format!("flaw_shadow_{}_{}", coord.x, coord.z),
+                kind: PropKind::Pillar,
+                pos: [2.2, 0.0, -2.2],
+                rot_y: 0.0,
+                scale: 1.0,
+                text: None,
+                anomaly: AnomalyKind::InvertedShadow,
+                flaw_hint: Some("Pillar casts a dark shadow straight toward the light".to_string()),
+            },
+            NonEuclideanEffect::None,
+        ),
+        5 => (
+            // Gaze-locked weeping chair that silently creeps closer whenever you look away!
+            PropSpec {
+                id: format!("flaw_weeping_{}_{}", coord.x, coord.z),
+                kind: PropKind::Chair,
+                pos: [2.6, 0.0, -2.8],
+                rot_y: 0.0,
+                scale: 1.05,
+                text: None,
+                anomaly: AnomalyKind::WeepingShift,
+                flaw_hint: Some("Chair silently moved closer whenever you looked away".to_string()),
+            },
+            NonEuclideanEffect::None,
+        ),
+        6 => (
+            // Superliminal-inspired gaze-locked perspective scale distortion!
+            PropSpec {
+                id: format!("flaw_scale_{}_{}", coord.x, coord.z),
+                kind: PropKind::Chair,
+                pos: [-2.4, 0.0, -2.5],
+                rot_y: 0.5,
+                scale: 1.85,
+                text: None,
+                anomaly: AnomalyKind::ImpossibleScale,
+                flaw_hint: Some(
+                    "Object warps between giant and miniature whenever you look away".to_string(),
+                ),
+            },
+            NonEuclideanEffect::BreathingStretch,
+        ),
+        7 => (
+            // Non-Euclidean infinite hallway loop!
+            PropSpec {
+                id: format!("flaw_loop_{}_{}", coord.x, coord.z),
+                kind: PropKind::DoorFrame,
+                pos: [0.0, 0.0, -2.6],
+                rot_y: 0.0,
+                scale: 1.0,
+                text: Some("LOOP CORRIDOR — THRESHOLD REPEATS".to_string()),
+                anomaly: AnomalyKind::SpatialLoop,
+                flaw_hint: Some(
+                    "Non-Euclidean spatial loop bends this corridor back on itself".to_string(),
+                ),
+            },
+            NonEuclideanEffect::LoopCorridor,
+        ),
+        _ => (
+            // Subtle Escher gravity tilt + breathing ceiling stretch!
+            PropSpec {
+                id: format!("flaw_escher_{}_{}", coord.x, coord.z),
+                kind: PropKind::ExitSign,
+                pos: [0.0, 2.85, -4.35],
+                rot_y: 0.0,
+                scale: 1.0,
+                text: Some("HORIZON DRIFT +6.5 DEG".to_string()),
+                anomaly: AnomalyKind::EscherTilt,
+                flaw_hint: Some("Room walls and horizon tilt off true gravity".to_string()),
+            },
+            if rng.gen_bool(0.5) {
+                NonEuclideanEffect::EscherTilt { degrees: 6.5 }
+            } else {
+                NonEuclideanEffect::BreathingStretch
+            },
+        ),
+    }
+}
+
+/// Apply an out-of-sight Non-Euclidean rewrite (prop insertion OR jarring room-theme swap!).
 pub fn mutate_chunk_behind_back(
     blueprint: &ChunkBlueprint,
     coord: ChunkCoord,
     mutation_index: u32,
     seed: u64,
+    act: u8,
+    lang: Language,
+    archive: &SubjectArchive,
 ) -> (ChunkBlueprint, String) {
     let mut rng = StdRng::seed_from_u64(hash_coord(seed, coord, 100 + mutation_index as u64));
     let mut next = blueprint.clone();
-    let mode = rng.gen_range(0..3);
+    let mode = rng.gen_range(0..4);
 
     let summary = match mode {
         0 => {
             next.props.push(PropSpec {
                 id: format!("shift_door_{}_{}_{}", coord.x, coord.z, mutation_index),
                 kind: PropKind::DoorFrame,
-                pos: [rng.gen_range(-2.2..2.2), 0.0, rng.gen_range(-2.2..2.2)],
+                pos: [rng.gen_range(-2.0..2.0), 0.0, rng.gen_range(-2.0..2.0)],
                 rot_y: rng.gen_range(0.0..PI),
                 scale: 1.05,
-                text: Some("DOORWAY THAT WAS NOT HERE BEFORE".to_string()),
+                text: Some("IMPOSSIBLE FREESTANDING DOORWAY".to_string()),
                 anomaly: AnomalyKind::NonEuclideanShift,
                 flaw_hint: Some("Freestanding doorway appeared behind your back".to_string()),
             });
             "A freestanding doorway materialized behind you.".to_string()
         }
         1 => {
+            // Full Non-Euclidean Theme Swap! The room you just left turned into Backstage/ServerCore!
+            next.theme = if act >= 3 {
+                RoomTheme::ServerCore
+            } else {
+                RoomTheme::BackstageMaintenance
+            };
+            next.light_rgb = [0.98, 0.56, 0.50];
+            next.non_euclidean = NonEuclideanEffect::BreathingStretch;
+            next.props.push(PropSpec {
+                id: format!("shift_swap_{}_{}_{}", coord.x, coord.z, mutation_index),
+                kind: PropKind::Graffiti,
+                pos: [0.0, 1.75, 2.2],
+                rot_y: PI,
+                scale: 1.1,
+                text: Some(archive.note_for(mutation_index as usize, lang)),
+                anomaly: AnomalyKind::NonEuclideanShift,
+                flaw_hint: Some(
+                    "Entire room behind you transformed into backstage maintenance".to_string(),
+                ),
+            });
+            "The room you just left transformed behind your back.".to_string()
+        }
+        2 => {
+            next.props.push(PropSpec {
+                id: format!("shift_weeping_{}_{}_{}", coord.x, coord.z, mutation_index),
+                kind: PropKind::Chair,
+                pos: [0.0, 0.0, 1.2],
+                rot_y: PI,
+                scale: 1.05,
+                text: None,
+                anomaly: AnomalyKind::WeepingShift,
+                flaw_hint: Some("Chair followed you out of view and blocked the hall".to_string()),
+            });
+            "Something dragged across the floor behind you.".to_string()
+        }
+        _ => {
+            next.non_euclidean = NonEuclideanEffect::EscherTilt { degrees: 7.0 };
             next.props.push(PropSpec {
                 id: format!("shift_exit_{}_{}_{}", coord.x, coord.z, mutation_index),
                 kind: PropKind::ExitSign,
@@ -348,23 +697,9 @@ pub fn mutate_chunk_behind_back(
                 scale: 1.1,
                 text: Some("EXIT MOVED WHILE YOU LOOKED AWAY".to_string()),
                 anomaly: AnomalyKind::NonEuclideanShift,
-                flaw_hint: Some("Room layout shifted while out of sight".to_string()),
+                flaw_hint: Some("Room tilted and exit sign relocated behind you".to_string()),
             });
-            next.light_rgb = [0.98, 0.86, 0.88];
-            "Lighting hue and signage shifted behind your back.".to_string()
-        }
-        _ => {
-            next.props.push(PropSpec {
-                id: format!("shift_chair_{}_{}_{}", coord.x, coord.z, mutation_index),
-                kind: PropKind::Chair,
-                pos: [0.2, 1.9, 0.2],
-                rot_y: 1.1,
-                scale: 1.15,
-                text: None,
-                anomaly: AnomalyKind::NonEuclideanShift,
-                flaw_hint: Some("Furniture shifted and hovered behind you".to_string()),
-            });
-            "A hovering chair appeared in the empty room behind you.".to_string()
+            "The room behind you subtly tilted off its axis.".to_string()
         }
     };
 
@@ -378,20 +713,41 @@ mod tests {
 
     #[test]
     fn origin_chunk_has_all_doors_open() {
-        let bp = generate_procedural_chunk(ChunkCoord::new(0, 0), 42, Difficulty::Liminal);
+        let arch = SubjectArchive::default();
+        let bp = generate_procedural_chunk(
+            ChunkCoord::new(0, 0),
+            42,
+            Difficulty::Liminal,
+            0,
+            Language::Chinese,
+            &arch,
+        );
         assert!(bp.doors.north && bp.doors.south && bp.doors.east && bp.doors.west);
         assert_eq!(bp.theme, RoomTheme::Poolroom);
     }
 
     #[test]
     fn mutation_plants_non_euclidean_shift() {
-        let base = generate_procedural_chunk(ChunkCoord::new(1, 0), 7, Difficulty::Liminal);
-        let (mutated, desc) = mutate_chunk_behind_back(&base, ChunkCoord::new(1, 0), 1, 7);
+        let arch = SubjectArchive::default();
+        let base = generate_procedural_chunk(
+            ChunkCoord::new(1, 0),
+            7,
+            Difficulty::Liminal,
+            2,
+            Language::English,
+            &arch,
+        );
+        let (mutated, desc) = mutate_chunk_behind_back(
+            &base,
+            ChunkCoord::new(1, 0),
+            1,
+            7,
+            2,
+            Language::English,
+            &arch,
+        );
         assert!(!desc.is_empty());
-        let has_shift = mutated
-            .props
-            .iter()
-            .any(|p| p.anomaly == AnomalyKind::NonEuclideanShift);
+        let has_shift = mutated.props.iter().any(|p| p.anomaly.is_non_euclidean());
         assert!(has_shift);
     }
 }

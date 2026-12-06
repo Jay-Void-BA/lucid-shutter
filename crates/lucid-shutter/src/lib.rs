@@ -2,6 +2,7 @@ mod app_state;
 mod audio;
 mod bedroom;
 mod camera_tool;
+mod font;
 mod player;
 mod runtime_bridge;
 mod ui;
@@ -9,27 +10,31 @@ mod world_render;
 
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
-use dream_core::auth::{load_player_config, save_player_config, AuthMethod};
+use dream_core::auth::{
+    load_player_config, load_subject_archive, save_player_config, AuthMethod,
+};
 use dream_core::flaw::FlawEvidence;
 use dream_core::logging::{log_event, LogLevel, MaintenanceLogger};
 
 use crate::app_state::{
-    GameSession, GameState, LogPanelState, LucidCameraState, ToastNotice, TouchControls,
+    CommsOverlayState, GameSession, GameState, LogPanelState, LucidCameraState, ToastNotice,
+    TouchControls,
 };
-use crate::audio::{setup_procedural_sfx, ProceduralSfx};
+use crate::audio::{play_sfx, setup_procedural_sfx, ProceduralSfx};
 use crate::bedroom::{enter_reality_bedroom, exit_reality_bedroom};
 use crate::camera_tool::{
     apply_accepted_flaw, apply_rejected_flaw, attach_handheld_camera, update_lucid_camera,
 };
+use crate::font::setup_ui_font;
 use crate::player::{
     read_mobile_touch_input, setup_player_and_camera, sync_cursor_lock, update_player_and_dream,
-    PlayerRig,
+    update_weeping_props, PlayerRig,
 };
 use crate::runtime_bridge::{AsyncEvent, RuntimeBridge};
 use crate::ui::{
-    handle_ui_buttons, handle_ui_keyboard_input, setup_log_overlay, spawn_awakening_ui,
+    handle_ui_buttons, handle_ui_keyboard_and_ime, setup_persistent_overlays, spawn_awakening_ui,
     spawn_bedroom_hud, spawn_judging_modal, spawn_playing_hud, spawn_settings_ui, spawn_title_ui,
-    update_dynamic_ui,
+    sync_mobile_ime, sync_responsive_ui_scale, update_dynamic_ui,
 };
 use crate::world_render::{animate_dream_world, setup_procedural_assets, sync_dream_chunks};
 
@@ -48,6 +53,7 @@ pub extern "C" fn main_rs() {
 /// Unified entry point across Windows, macOS, Linux, Android, and iOS.
 pub fn run_app() {
     let config = load_player_config();
+    let archive = load_subject_archive();
     MaintenanceLogger::global().set_min_level(config.log_level);
     let min_level = config.log_level;
 
@@ -55,25 +61,32 @@ pub fn run_app() {
         LogLevel::Info,
         "bootstrap",
         format!(
-            "booting Lucid Shutter (backend={}, diff={}, log_tier={})",
+            "booting Lucid Shutter v0.2 (subject=#{:03}, backend={}, lang={}, touch={:?})",
+            archive.next_subject_number,
             config.backend.label(),
-            config.difficulty.label(),
-            min_level.label()
+            config.language.label(),
+            config.touch.scheme
         ),
     );
 
-    let show_touch_hud = cfg!(any(target_os = "android", target_os = "ios"));
+    let show_touch_hud =
+        cfg!(any(target_os = "android", target_os = "ios")) || config.touch.force_show_touch_hud;
     let log_panel = LogPanelState {
         visible: false,
         filter_tier: min_level,
     };
 
     App::new()
-        .insert_resource(ClearColor(Color::srgb(0.84, 0.88, 0.90)))
-        .insert_resource(GameSession::new(config))
+        .insert_resource(ClearColor(Color::srgb(0.82, 0.87, 0.89)))
+        .insert_resource(AmbientLight {
+            color: Color::srgb(0.88, 0.91, 0.94),
+            brightness: 210.0,
+        })
+        .insert_resource(GameSession::new(config, archive))
         .insert_resource(RuntimeBridge::new())
         .insert_resource(LucidCameraState::default())
         .insert_resource(ToastNotice::default())
+        .insert_resource(CommsOverlayState::default())
         .insert_resource(TouchControls {
             show_touch_hud,
             ..default()
@@ -98,11 +111,13 @@ pub fn run_app() {
         .add_systems(
             Startup,
             (
+                setup_ui_font,
                 setup_procedural_assets,
                 setup_procedural_sfx,
                 setup_player_and_camera,
-                setup_log_overlay,
-            ),
+                setup_persistent_overlays,
+            )
+                .chain(),
         )
         .add_systems(OnEnter(GameState::Title), spawn_title_ui)
         .add_systems(OnEnter(GameState::Settings), spawn_settings_ui)
@@ -117,6 +132,8 @@ pub fn run_app() {
         .add_systems(
             Update,
             (
+                sync_responsive_ui_scale,
+                sync_mobile_ime,
                 attach_handheld_camera,
                 drain_runtime_bridge_events,
                 sync_dream_chunks,
@@ -124,8 +141,9 @@ pub fn run_app() {
                 sync_cursor_lock,
                 read_mobile_touch_input,
                 update_player_and_dream,
+                update_weeping_props,
                 update_lucid_camera,
-                handle_ui_keyboard_input,
+                handle_ui_keyboard_and_ime,
                 handle_ui_buttons,
                 update_dynamic_ui,
             ),
@@ -133,13 +151,14 @@ pub fn run_app() {
         .run();
 }
 
-/// Drain asynchronous Tokio AI & OAuth results into Bevy ECS without blocking frames.
+/// Drain asynchronous Tokio AI, A.R.I.A. narrative, and OAuth results into Bevy ECS.
 #[allow(clippy::too_many_arguments)]
 fn drain_runtime_bridge_events(
     mut commands: Commands,
     mut next_state: ResMut<NextState<GameState>>,
     mut session: ResMut<GameSession>,
     mut cam_state: ResMut<LucidCameraState>,
+    mut comms: ResMut<CommsOverlayState>,
     mut toast: ResMut<ToastNotice>,
     sfx: Res<ProceduralSfx>,
     bridge: Res<RuntimeBridge>,
@@ -154,6 +173,17 @@ fn drain_runtime_bridge_events(
                 session
                     .director
                     .fail_chunk_generation_with_fallback(coord, &reason);
+            }
+            AsyncEvent::OverseerBroadcast {
+                reply,
+                from_talkback,
+            } => {
+                if from_talkback {
+                    comms.awaiting_reply = false;
+                    session.narrative.add_instability(reply.instability_delta);
+                }
+                session.narrative.push_broadcast(reply.dialogue, 9.5);
+                play_sfx(&mut commands, sfx.intercom.clone());
             }
             AsyncEvent::JudgeVerdict { snapshot, verdict } => match verdict {
                 Ok(v) if v.valid => {
@@ -173,6 +203,7 @@ fn drain_runtime_bridge_events(
                         &mut session,
                         &mut toast,
                         &sfx,
+                        &bridge,
                         evidence,
                     );
                 }
@@ -199,13 +230,12 @@ fn drain_runtime_bridge_events(
                 Err(err) => {
                     log_event(LogLevel::Warn, "ai", format!("AI judge failed: {err}"));
                     cam_state.awaiting_ai_judge = false;
-                    // Graceful fallback: if the prop actually had a semantic anomaly, honor it.
                     if snapshot.prop_anomaly.is_flaw() {
                         let evidence = FlawEvidence {
                             index: session.progress.flaw_count() + 1,
                             dedup_key: snapshot.dedup_key(),
                             category: snapshot.player_tag,
-                            title: "Dream Seam (Offline Fallback)".to_string(),
+                            title: "Dream Seam (Fallback)".to_string(),
                             dream_comment: snapshot
                                 .flaw_hint
                                 .unwrap_or_else(|| "Verified via local fallback.".to_string()),
@@ -219,6 +249,7 @@ fn drain_runtime_bridge_events(
                             &mut session,
                             &mut toast,
                             &sfx,
+                            &bridge,
                             evidence,
                         );
                     } else {

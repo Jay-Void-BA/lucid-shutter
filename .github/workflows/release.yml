@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.1.0)"
+        description: "Release tag name (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
+      prerelease:
+        description: "Mark as Pre-release (default: true)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -19,7 +24,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   publish-release:
-    name: Publish GitHub Release
+    name: Publish GitHub Pre-release
     needs: build-all
     runs-on: ubuntu-latest
     steps:
@@ -36,11 +41,12 @@ jobs:
           sha256sum lucid-shutter-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create GitHub Pre-release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: "Lucid Shutter ${{ inputs.tag || github.ref_name }}"
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease == false && 'false' || 'true' }}
           generate_release_notes: true
           files: |
             release-artifacts/lucid-shutter-*

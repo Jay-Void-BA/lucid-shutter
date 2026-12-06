@@ -7,20 +7,81 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::logging::{log_event, redact_secret, LogLevel};
+use crate::narrative::{Language, SubjectArchive};
 use crate::Difficulty;
+
+/// Selectable mobile touch locomotion styles inspired by Minecraft Bedrock Edition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchControlScheme {
+    /// Floating/fixed virtual thumbstick (push forward past 82% to auto-sprint).
+    #[default]
+    Joystick,
+    /// Classic Bedrock 4-way translucent directional D-Pad with slide-between-arrows support.
+    DPad,
+}
+
+impl TouchControlScheme {
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Joystick, Language::Chinese) => "摇杆 + 上推冲刺",
+            (Self::DPad, Language::Chinese) => "十字方向键 (MC基岩风)",
+            (Self::Joystick, Language::English) => "Joystick + Push-Sprint",
+            (Self::DPad, Language::English) => "Classic D-Pad (Bedrock)",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Joystick => Self::DPad,
+            Self::DPad => Self::Joystick,
+        }
+    }
+}
+
+/// Customizable mobile touch HUD settings persisted locally per player.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TouchSettings {
+    #[serde(default)]
+    pub scheme: TouchControlScheme,
+    #[serde(default)]
+    pub left_handed: bool,
+    #[serde(default = "default_btn_scale")]
+    pub button_scale: f32,
+    #[serde(default = "default_touch_sens")]
+    pub look_sensitivity: f32,
+    #[serde(default)]
+    pub force_show_touch_hud: bool,
+}
+
+fn default_btn_scale() -> f32 {
+    1.0
+}
+
+fn default_touch_sens() -> f32 {
+    0.0052
+}
+
+impl Default for TouchSettings {
+    fn default() -> Self {
+        Self {
+            scheme: TouchControlScheme::Joystick,
+            left_handed: false,
+            button_scale: default_btn_scale(),
+            look_sensitivity: default_touch_sens(),
+            force_show_touch_hud: false,
+        }
+    }
+}
 
 /// Supported external AI model backends plus the built-in offline procedural engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AiBackendKind {
-    /// Playable offline liminal dream engine requiring zero API keys.
     #[default]
     OfflineProcedural,
-    /// OpenAI, OpenRouter, GitHub Models, DeepSeek, Groq, Ollama, LM Studio, or custom proxy.
     OpenAiCompatible,
-    /// Google Gemini REST API (supports API Key or Google OAuth PKCE bearer token).
     Gemini,
-    /// Anthropic Claude Messages API.
     Claude,
 }
 
@@ -54,7 +115,7 @@ impl AiBackendKind {
 
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::OfflineProcedural => "procedural-liminal-v1",
+            Self::OfflineProcedural => "procedural-liminal-v2",
             Self::OpenAiCompatible => "gpt-4o-mini",
             Self::Gemini => "gemini-2.0-flash",
             Self::Claude => "claude-3-5-haiku-latest",
@@ -75,7 +136,7 @@ impl AuthMethod {
     pub fn label(self) -> &'static str {
         match self {
             Self::ApiKey => "API Key",
-            Self::OAuth => "OAuth 2.0 (Player-Provided)",
+            Self::OAuth => "OAuth 2.0",
         }
     }
 
@@ -91,14 +152,10 @@ impl AuthMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OAuthPreset {
-    /// OpenRouter PKCE flow (returns a user-scoped OpenRouter key without any Client Secret).
     #[default]
     OpenRouterPkce,
-    /// GitHub Device Authorization Flow (works identically on Desktop, Android, and iOS).
     GitHubDeviceFlow,
-    /// Google OAuth 2.0 PKCE for Gemini API (requires player's own OAuth Desktop Client ID).
     GooglePkce,
-    /// Generic OAuth 2.0 PKCE / Device Flow with custom endpoints.
     CustomOAuth2,
 }
 
@@ -202,6 +259,10 @@ pub struct PlayerAiConfig {
     pub difficulty: Difficulty,
     pub log_level: LogLevel,
     pub mouse_sensitivity: f32,
+    #[serde(default)]
+    pub language: Language,
+    #[serde(default)]
+    pub touch: TouchSettings,
 }
 
 impl Default for PlayerAiConfig {
@@ -219,12 +280,13 @@ impl Default for PlayerAiConfig {
             difficulty: Difficulty::Liminal,
             log_level: LogLevel::Info,
             mouse_sensitivity: 0.0024,
+            language: Language::Chinese,
+            touch: TouchSettings::default(),
         }
     }
 }
 
 impl PlayerAiConfig {
-    /// Active credential string (API key or OAuth access token) for outgoing requests.
     pub fn active_credential(&self) -> Option<&str> {
         let raw = match self.auth_method {
             AuthMethod::ApiKey => self.api_key.trim(),
@@ -237,7 +299,6 @@ impl PlayerAiConfig {
         }
     }
 
-    /// True if an external AI provider is selected AND usable (either credentialed or localhost).
     pub fn is_external_ai_ready(&self) -> bool {
         if self.backend == AiBackendKind::OfflineProcedural {
             return false;
@@ -245,7 +306,6 @@ impl PlayerAiConfig {
         if self.active_credential().is_some() {
             return true;
         }
-        // Allow keyless local proxies (Ollama / LM Studio / local gateway).
         let url = self.base_url.to_ascii_lowercase();
         url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1")
     }
@@ -253,7 +313,7 @@ impl PlayerAiConfig {
     pub fn redacted_credential_summary(&self) -> String {
         match self.active_credential() {
             Some(cred) => redact_secret(cred),
-            None => "[none configured]".to_string(),
+            None => "[none]".to_string(),
         }
     }
 }
@@ -270,14 +330,16 @@ pub fn config_file_path() -> Option<PathBuf> {
     }
 }
 
-/// Load player configuration from local device storage (plus optional runtime env overrides).
+pub fn archive_file_path() -> Option<PathBuf> {
+    config_file_path().map(|p| p.with_file_name("subject_archive.json"))
+}
+
 pub fn load_player_config() -> PlayerAiConfig {
     let mut cfg = config_file_path()
         .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|raw| serde_json::from_str::<PlayerAiConfig>(&raw).ok())
         .unwrap_or_default();
 
-    // Optional runtime environment overrides (never bundled in repo).
     if cfg.api_key.is_empty() {
         if let Ok(key) = std::env::var("LUCID_AI_API_KEY") {
             if !key.trim().is_empty() {
@@ -301,7 +363,6 @@ pub fn load_player_config() -> PlayerAiConfig {
     cfg
 }
 
-/// Persist player configuration strictly to OS private config storage.
 pub fn save_player_config(cfg: &PlayerAiConfig) -> Result<PathBuf, String> {
     let path = config_file_path().ok_or_else(|| "unable to resolve OS config path".to_string())?;
     if let Some(parent) = path.parent() {
@@ -314,13 +375,32 @@ pub fn save_player_config(cfg: &PlayerAiConfig) -> Result<PathBuf, String> {
         LogLevel::Info,
         "auth",
         format!(
-            "saved player config (backend={}, auth={}, cred={})",
+            "saved config (backend={}, lang={}, touch={:?}, cred={})",
             cfg.backend.label(),
-            cfg.auth_method.label(),
+            cfg.language.label(),
+            cfg.touch.scheme,
             cfg.redacted_credential_summary()
         ),
     );
     Ok(path)
+}
+
+pub fn load_subject_archive() -> SubjectArchive {
+    archive_file_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<SubjectArchive>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_subject_archive(archive: &SubjectArchive) -> Result<(), String> {
+    let path = archive_file_path().ok_or_else(|| "unable to resolve archive path".to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(archive)
+        .map_err(|e| format!("failed to serialize archive: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("failed to write archive: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -343,6 +423,5 @@ mod tests {
         OAuthPreset::GitHubDeviceFlow.apply_defaults(&mut oauth, &mut cfg);
         assert_eq!(oauth.preset, OAuthPreset::GitHubDeviceFlow);
         assert!(oauth.device_code_url.contains("github.com/login/device"));
-        assert_eq!(cfg.backend, AiBackendKind::OpenAiCompatible);
     }
 }

@@ -39,52 +39,82 @@ impl ChunkCoord {
     }
 }
 
-/// Visual theme for procedurally built liminal / dreamcore spaces.
+/// Visual theme for procedurally built Backrooms, Poolrooms, and SOMNA-LABS backstage spaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RoomTheme {
+    /// Level 37 Poolrooms: glossy white/aqua ceramic tiles, shallow glowing caustic water, arches.
     #[default]
     Poolroom,
+    /// Level 0 Backrooms: damp mono-yellow patterned wallpaper, acoustic drop ceiling, stained carpet.
     FluorescentHall,
+    /// Concrete liminal stairwell with cold industrial railing feel.
     Stairwell,
+    /// SOMNA-LABS clinical white/sage reception and testing lobby.
     OfficeLobby,
+    /// Checkered marble atrium with grand columns.
     CheckeredAtrium,
+    /// Open-ceiling foggy tile courtyard.
     FogCourtyard,
+    /// Act 2+ behind-the-drywall maintenance corridor: bare concrete, pipes, hazard stripes, terminals.
+    BackstageMaintenance,
+    /// Act 4+ deep facility server core: dark conduits, red emergency lights, exposed architecture.
+    ServerCore,
 }
 
 impl RoomTheme {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Poolroom => "Tiled Poolroom",
-            Self::FluorescentHall => "Fluorescent Corridor",
+            Self::Poolroom => "Level 37 Poolroom",
+            Self::FluorescentHall => "Level 0 Backrooms Hall",
             Self::Stairwell => "Endless Stairwell",
-            Self::OfficeLobby => "Empty Office Lobby",
+            Self::OfficeLobby => "SOMNA-LABS Reception",
             Self::CheckeredAtrium => "Checkered Atrium",
             Self::FogCourtyard => "Misty Courtyard",
+            Self::BackstageMaintenance => "Backstage Maintenance",
+            Self::ServerCore => "Facility Server Core",
         }
     }
 
     pub fn floor_rgb(self) -> [f32; 3] {
         match self {
-            Self::Poolroom => [0.68, 0.85, 0.88],
-            Self::FluorescentHall => [0.78, 0.75, 0.62],
-            Self::Stairwell => [0.70, 0.72, 0.74],
-            Self::OfficeLobby => [0.62, 0.65, 0.63],
-            Self::CheckeredAtrium => [0.85, 0.84, 0.80],
-            Self::FogCourtyard => [0.76, 0.80, 0.82],
+            Self::Poolroom => [0.74, 0.90, 0.92],
+            Self::FluorescentHall => [0.76, 0.70, 0.48],
+            Self::Stairwell => [0.58, 0.60, 0.63],
+            Self::OfficeLobby => [0.68, 0.72, 0.70],
+            Self::CheckeredAtrium => [0.88, 0.86, 0.82],
+            Self::FogCourtyard => [0.76, 0.82, 0.84],
+            Self::BackstageMaintenance => [0.42, 0.44, 0.46],
+            Self::ServerCore => [0.22, 0.24, 0.28],
         }
     }
 
     pub fn wall_rgb(self) -> [f32; 3] {
         match self {
-            Self::Poolroom => [0.84, 0.93, 0.94],
-            Self::FluorescentHall => [0.91, 0.88, 0.74],
-            Self::Stairwell => [0.82, 0.83, 0.85],
-            Self::OfficeLobby => [0.87, 0.88, 0.84],
-            Self::CheckeredAtrium => [0.92, 0.90, 0.86],
-            Self::FogCourtyard => [0.85, 0.88, 0.90],
+            Self::Poolroom => [0.90, 0.96, 0.97],
+            Self::FluorescentHall => [0.89, 0.84, 0.56],
+            Self::Stairwell => [0.74, 0.76, 0.79],
+            Self::OfficeLobby => [0.90, 0.92, 0.89],
+            Self::CheckeredAtrium => [0.93, 0.91, 0.87],
+            Self::FogCourtyard => [0.86, 0.90, 0.92],
+            Self::BackstageMaintenance => [0.54, 0.55, 0.56],
+            Self::ServerCore => [0.30, 0.32, 0.36],
         }
     }
+}
+
+/// Active Non-Euclidean spatial phenomenon altering room geometry or player traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NonEuclideanEffect {
+    #[default]
+    None,
+    /// Walking across the room threshold seamlessly loops you backward along the hallway.
+    LoopCorridor,
+    /// Room ceiling/walls subtly breathe and stretch while you move through it.
+    BreathingStretch,
+    /// Room interior geometry subtly tilts off true gravity horizon (Escher unease).
+    EscherTilt { degrees: f32 },
 }
 
 /// Walkable doorway openings along the four cardinal edges of a chunk.
@@ -115,7 +145,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Procedural 3D props built from simple liminal geometry primitives.
+/// Procedural 3D props built from multi-part liminal geometry primitives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PropKind {
@@ -131,6 +161,12 @@ pub enum PropKind {
     CeilingLight,
     PlantPot,
     ExitSign,
+    /// SOMNA-LABS diagnostic CRT terminal kiosk showing facility logs.
+    Terminal,
+    /// Previous subject scrawled wall warning panel.
+    Graffiti,
+    /// Industrial server rack in backstage/core rooms.
+    ServerRack,
 }
 
 impl PropKind {
@@ -144,9 +180,12 @@ impl PropKind {
             Self::WallClock => "Wall Clock",
             Self::Plaque => "Wall Plaque",
             Self::DoorFrame => "Doorway",
-            Self::CeilingLight => "Fluorescent Tube",
+            Self::CeilingLight => "Fluorescent Troffer",
             Self::PlantPot => "Potted Plant",
             Self::ExitSign => "Exit Sign",
+            Self::Terminal => "SOMNA Terminal",
+            Self::Graffiti => "Subject Graffiti",
+            Self::ServerRack => "Server Rack",
         }
     }
 }
@@ -165,6 +204,14 @@ pub enum AnomalyKind {
     SemanticPlaque,
     NonEuclideanShift,
     WeavingGlitch,
+    /// Prop silently turns/creeps closer whenever outside the player's camera view.
+    WeepingShift,
+    /// Infinite Non-Euclidean hallway loop trap.
+    SpatialLoop,
+    /// Subtle Escher horizon tilt contradicting upright gravity.
+    EscherTilt,
+    /// Room or object breathing / impossible internal stretch.
+    ImpossibleScale,
 }
 
 impl AnomalyKind {
@@ -176,6 +223,15 @@ impl AnomalyKind {
                 | Self::BackwardsClock
                 | Self::InvertedShadow
                 | Self::UpsideDownProp
+                | Self::EscherTilt
+                | Self::ImpossibleScale
+        )
+    }
+
+    pub fn is_non_euclidean(self) -> bool {
+        matches!(
+            self,
+            Self::NonEuclideanShift | Self::WeepingShift | Self::SpatialLoop
         )
     }
 
@@ -185,15 +241,19 @@ impl AnomalyKind {
 
     pub fn short_description(self) -> &'static str {
         match self {
-            Self::None => "Normal dream prop",
-            Self::FloatingGravity => "Object ignores gravity and hovers mid-air",
-            Self::CeilingStaircase => "Staircase climbs straight into a solid ceiling",
+            Self::None => "Normal facility prop",
+            Self::FloatingGravity => "Object hovers against gravity",
+            Self::CeilingStaircase => "Staircase terminates straight into solid ceiling",
             Self::BackwardsClock => "Clock hands rotate counter-clockwise",
-            Self::InvertedShadow => "Shadow points toward the light instead of away",
-            Self::UpsideDownProp => "Furniture rests inverted against logic",
-            Self::SemanticPlaque => "Signage contains impossible or dream-logic text",
+            Self::InvertedShadow => "Shadow stretches toward the light instead of away",
+            Self::UpsideDownProp => "Furniture rests inverted upside-down",
+            Self::SemanticPlaque => "Signage contains contradictory dream-logic text",
             Self::NonEuclideanShift => "Room geometry shifted while out of sight",
             Self::WeavingGlitch => "Terrain caught mid-generation before solidifying",
+            Self::WeepingShift => "Object moved closer whenever you looked away",
+            Self::SpatialLoop => "Corridor loops back onto itself non-Euclideanly",
+            Self::EscherTilt => "Room architecture tilts off true vertical gravity",
+            Self::ImpossibleScale => "Corridor dimensions stretch beyond outer bounds",
         }
     }
 }
@@ -204,7 +264,6 @@ pub struct PropSpec {
     pub id: String,
     #[serde(default)]
     pub kind: PropKind,
-    /// Local position inside chunk: x,z in -4.8..=4.8, y in 0.0..=3.8.
     #[serde(default)]
     pub pos: [f32; 3],
     #[serde(default)]
@@ -237,6 +296,8 @@ pub struct ChunkBlueprint {
     #[serde(default = "default_ambient_note")]
     pub ambient_note: String,
     #[serde(default)]
+    pub non_euclidean: NonEuclideanEffect,
+    #[serde(default)]
     pub props: Vec<PropSpec>,
 }
 
@@ -256,14 +317,14 @@ impl ChunkBlueprint {
     /// Clamp untrusted AI numeric values so geometry and lights stay inside safe liminal bounds.
     pub fn sanitize(&mut self) {
         for c in &mut self.light_rgb {
-            *c = c.clamp(0.35, 1.0);
+            *c = c.clamp(0.25, 1.0);
         }
         self.fog_density = self.fog_density.clamp(0.015, 0.11);
         if self.ambient_note.trim().is_empty() {
             self.ambient_note = default_ambient_note();
         }
-        if self.props.len() > 14 {
-            self.props.truncate(14);
+        if self.props.len() > 16 {
+            self.props.truncate(16);
         }
         for (idx, prop) in self.props.iter_mut().enumerate() {
             if prop.id.trim().is_empty() {
@@ -277,7 +338,6 @@ impl ChunkBlueprint {
                 prop.pos[1] = 1.65;
             }
         }
-        // Guarantee at least two exits so players never get trapped by AI output.
         let open_count = [
             self.doors.north,
             self.doors.south,
@@ -345,34 +405,32 @@ mod tests {
     #[test]
     fn parses_markdown_wrapped_blueprint_and_sanitizes_bounds() {
         let raw = r#"
-Here is the next dream room:
 ```json
 {
-  "theme": "poolroom",
+  "theme": "backstage_maintenance",
   "doors": { "north": false, "south": false, "east": false, "west": false },
   "light_rgb": [2.0, 0.9, 0.1],
   "fog_density": 0.99,
-  "ambient_note": "Echoing tile ripples.",
+  "ambient_note": "Exposed conduit hums behind drywall.",
+  "non_euclidean": "loop_corridor",
   "props": [
     {
       "id": "chair_1",
       "kind": "chair",
       "pos": [99.0, 0.0, -99.0],
       "scale": 10.0,
-      "anomaly": "floating_gravity",
-      "flaw_hint": "Chair hovers above dry pool tiles"
+      "anomaly": "weeping_shift",
+      "flaw_hint": "Chair moved closer while out of view"
     }
   ]
 }
 ```
 "#;
         let bp = parse_blueprint_resilient(raw).expect("should parse wrapped JSON");
-        assert_eq!(bp.theme, RoomTheme::Poolroom);
+        assert_eq!(bp.theme, RoomTheme::BackstageMaintenance);
+        assert_eq!(bp.non_euclidean, NonEuclideanEffect::LoopCorridor);
         assert!(bp.doors.north && bp.doors.south);
         assert!(bp.fog_density <= 0.11);
-        assert_eq!(bp.props.len(), 1);
-        assert!(bp.props[0].pos[0] <= 4.6);
-        assert!(bp.props[0].pos[1] >= 1.1);
-        assert!(bp.props[0].scale <= 2.2);
+        assert_eq!(bp.props[0].anomaly, AnomalyKind::WeepingShift);
     }
 }

@@ -4,6 +4,7 @@ pub mod blueprint;
 pub mod director;
 pub mod flaw;
 pub mod logging;
+pub mod narrative;
 pub mod procedural;
 pub mod stamina;
 
@@ -12,18 +13,15 @@ use serde::{Deserialize, Serialize};
 /// Width and depth (in meters) of each square liminal dream chunk.
 pub const CHUNK_SIZE: f32 = 12.0;
 
-/// Number of confirmed flaws required to trigger Lucid Awakening.
+/// Number of confirmed flaws required to trigger Act V finale.
 pub const TARGET_FLAWS: usize = 5;
 
-/// Difficulty levels controlling dream prefetch, anomaly subtlety, stamina curve, and backlash.
+/// Difficulty levels controlling prefetch, anomaly density/subtlety, stamina, and backlash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Difficulty {
-    /// Easy: closer prefetch boundary, forgiving stamina, clearer flaws.
     Lucid,
-    /// Normal: balanced liminal tension and realistic human stamina pacing.
     #[default]
     Liminal,
-    /// Hard: aggressive prefetch, harsher dream fog drag, subtle semantic and behind-the-back flaws.
     Abyss,
 }
 
@@ -44,7 +42,6 @@ impl Difficulty {
         }
     }
 
-    /// How many chunks ahead of the player the director requests in advance.
     pub fn prefetch_radius_chunks(self) -> i32 {
         match self {
             Self::Lucid => 1,
@@ -53,25 +50,22 @@ impl Difficulty {
         }
     }
 
-    /// Duration (seconds) a chunk remains visibly in its wireframe Weaving phase.
     pub fn weaving_duration_secs(self) -> f32 {
         match self {
-            Self::Lucid => 3.2,
-            Self::Liminal => 2.2,
-            Self::Abyss => 1.3,
+            Self::Lucid => 3.0,
+            Self::Liminal => 2.0,
+            Self::Abyss => 1.2,
         }
     }
 
-    /// Seconds between out-of-sight Non-Euclidean behind-the-back mutations.
     pub fn mutation_interval_secs(self) -> f32 {
         match self {
-            Self::Lucid => 18.0,
-            Self::Liminal => 11.0,
-            Self::Abyss => 6.5,
+            Self::Lucid => 17.0,
+            Self::Liminal => 10.5,
+            Self::Abyss => 6.0,
         }
     }
 
-    /// Base sprint speed multiplier before physiological fatigue attenuation.
     pub fn sprint_multiplier(self) -> f32 {
         match self {
             Self::Lucid => 1.65,
@@ -80,7 +74,6 @@ impl Difficulty {
         }
     }
 
-    /// Assimilation penalty added on a false camera capture (0..=100 scale).
     pub fn false_capture_assimilation(self) -> f32 {
         match self {
             Self::Lucid => 20.0,
@@ -89,19 +82,18 @@ impl Difficulty {
         }
     }
 
-    /// Subtle emissive clue strength on flaws (higher on Easy, zero on Hard).
+    /// Subtle emissive clue strength: barely noticeable on Easy, ZERO glow on Normal & Hard!
     pub fn flaw_hint_glow(self) -> f32 {
         match self {
-            Self::Lucid => 0.40,
-            Self::Liminal => 0.14,
+            Self::Lucid => 0.14,
+            Self::Liminal => 0.0,
             Self::Abyss => 0.0,
         }
     }
 }
 
-/// Build the shared cross-platform rustls HTTP client used for AI providers and OAuth flows.
 pub fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
-        .user_agent("LucidShutter/0.1.0")
+        .user_agent("LucidShutter/0.2.0")
         .build()
 }

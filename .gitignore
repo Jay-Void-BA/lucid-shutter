@@ -26,8 +26,12 @@ lucid-shutter-config.json
 /mobile/ios/build/
 /mobile/ios/Payload/
 
-# Packaging outputs
+# Packaging outputs & CI-generated assets
 /dist/
+/assets/icon.ico
+/crates/lucid-shutter/assets/fonts/cjk.ttf
+/mobile/android/app/src/main/res/mipmap-*/
+/mobile/ios/Assets.xcassets/AppIcon.appiconset/*.png
 
 # OS & editor files
 .DS_Store

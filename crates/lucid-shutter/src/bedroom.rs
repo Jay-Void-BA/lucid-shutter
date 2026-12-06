@@ -3,8 +3,9 @@ use std::f32::consts::FRAC_PI_2;
 use bevy::prelude::*;
 use dream_core::blueprint::{AnomalyKind, ChunkCoord, PropKind};
 use dream_core::logging::{log_event, LogLevel};
+use dream_core::narrative::{bedroom_aria_whisper, Language};
 
-use crate::app_state::ToastNotice;
+use crate::app_state::{GameSession, ToastNotice};
 use crate::player::{reset_player_transform, MainCamera, PlayerRig};
 use crate::world_render::{BackwardsClockHand, InspectableTarget};
 
@@ -17,6 +18,7 @@ pub fn enter_reality_bedroom(
     mut clear_color: ResMut<ClearColor>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut session: ResMut<GameSession>,
     mut toast: ResMut<ToastNotice>,
     mut rig_q: Query<(&mut PlayerRig, &mut Transform)>,
     mut cam_q: Query<&mut DistanceFog, With<MainCamera>>,
@@ -34,8 +36,15 @@ pub fn enter_reality_bedroom(
         fog.falloff = FogFalloff::Exponential { density: 0.015 };
     }
 
+    let lang = session.config.language;
+    session
+        .narrative
+        .push_broadcast(bedroom_aria_whisper(lang), 8.5);
     toast.show(
-        "Morning light fills your bedroom. You woke up... didn't you?",
+        match lang {
+            Language::Chinese => "清晨的阳光洒满卧室。你醒了……对吧？",
+            Language::English => "Morning light fills your bedroom. You woke up... didn't you?",
+        },
         Color::srgb(0.96, 0.90, 0.72),
         5.5,
     );
@@ -74,7 +83,6 @@ pub fn enter_reality_bedroom(
         ..default()
     });
 
-    // Room shell (8m x 8m warm bedroom)
     commands.spawn((
         BedroomEntity,
         Mesh3d(meshes.add(Plane3d::default().mesh().size(8.0, 8.0))),
@@ -95,7 +103,6 @@ pub fn enter_reality_bedroom(
         ));
     }
 
-    // Warm morning directional/point sunlight
     commands.spawn((
         BedroomEntity,
         PointLight {
@@ -107,7 +114,6 @@ pub fn enter_reality_bedroom(
         Transform::from_xyz(2.8, 2.9, 0.5),
     ));
 
-    // Sunlit East window
     commands.spawn((
         BedroomEntity,
         Mesh3d(meshes.add(Cuboid::new(0.12, 1.6, 2.2))),
@@ -115,7 +121,6 @@ pub fn enter_reality_bedroom(
         Transform::from_xyz(3.88, 1.9, -0.4),
     ));
 
-    // Bed with pillow & duvet (West side)
     commands.spawn((
         BedroomEntity,
         Mesh3d(meshes.add(Cuboid::new(2.0, 0.52, 2.5))),
@@ -129,7 +134,6 @@ pub fn enter_reality_bedroom(
         Transform::from_xyz(-2.4, 0.60, -2.5),
     ));
 
-    // Wooden desk (North-East)
     commands.spawn((
         BedroomEntity,
         Mesh3d(meshes.add(Cuboid::new(1.6, 0.76, 0.78))),
@@ -137,7 +141,11 @@ pub fn enter_reality_bedroom(
         Transform::from_xyz(1.9, 0.38, -3.2),
     ));
 
-    // --- HIDDEN 6TH FLAW #1: Wall Calendar reading "TUESDAY, FEB 30" ---
+    // Hidden 6th Flaw #1: Wall Calendar reading FEB 30
+    let cal_sign = match lang {
+        Language::Chinese => "挂历：星期二 —— 2 月 30 日",
+        Language::English => "WALL CALENDAR: TUESDAY — FEBRUARY 30",
+    };
     commands
         .spawn((
             BedroomEntity,
@@ -148,7 +156,7 @@ pub fn enter_reality_bedroom(
                 prop_id: Some("bedroom_feb30_calendar".to_string()),
                 prop_kind: Some(PropKind::Plaque),
                 anomaly: AnomalyKind::SemanticPlaque,
-                sign_text: Some("WALL CALENDAR: TUESDAY — FEBRUARY 30".to_string()),
+                sign_text: Some(cal_sign.to_string()),
                 flaw_hint: Some("February 30 does not exist in waking reality".to_string()),
                 half_extents: Vec3::new(0.65, 0.72, 0.35),
                 is_bedroom_sixth_flaw: true,
@@ -166,7 +174,11 @@ pub fn enter_reality_bedroom(
             ));
         });
 
-    // --- HIDDEN 6TH FLAW #2: Bedroom Wall Clock quietly ticking counter-clockwise ---
+    // Hidden 6th Flaw #2: Backwards Bedroom Wall Clock
+    let clk_sign = match lang {
+        Language::Chinese => "卧室挂钟 —— 指针正悄悄逆时针转动",
+        Language::English => "BEDROOM CLOCK — HAND MOVING COUNTER-CLOCKWISE",
+    };
     commands
         .spawn((
             BedroomEntity,
@@ -177,7 +189,7 @@ pub fn enter_reality_bedroom(
                 prop_id: Some("bedroom_backwards_clock".to_string()),
                 prop_kind: Some(PropKind::WallClock),
                 anomaly: AnomalyKind::BackwardsClock,
-                sign_text: Some("BEDROOM CLOCK — HAND MOVING COUNTER-CLOCKWISE".to_string()),
+                sign_text: Some(clk_sign.to_string()),
                 flaw_hint: Some("Even here, time still runs backwards".to_string()),
                 half_extents: Vec3::new(0.55, 0.55, 0.35),
                 is_bedroom_sixth_flaw: true,
@@ -197,7 +209,11 @@ pub fn enter_reality_bedroom(
             ));
         });
 
-    // --- HIDDEN 6TH FLAW #3: Sunbeam patch cast on the wrong side (East instead of West) ---
+    // Hidden 6th Flaw #3: Wrong-angle morning sunbeam
+    let sun_sign = match lang {
+        Language::Chinese => "晨光光斑的方向与窗户完全相反",
+        Language::English => "SUNLIGHT PATCH FALLS AT AN IMPOSSIBLE ANGLE",
+    };
     commands.spawn((
         BedroomEntity,
         Mesh3d(meshes.add(Cuboid::new(1.8, 0.02, 1.4))),
@@ -208,7 +224,7 @@ pub fn enter_reality_bedroom(
             prop_id: Some("bedroom_wrong_sunbeam".to_string()),
             prop_kind: Some(PropKind::Plaque),
             anomaly: AnomalyKind::InvertedShadow,
-            sign_text: Some("SUNLIGHT PATCH FALLS AT AN IMPOSSIBLE ANGLE".to_string()),
+            sign_text: Some(sun_sign.to_string()),
             flaw_hint: Some("Morning sunlight bends away from the window".to_string()),
             half_extents: Vec3::new(0.95, 0.35, 0.8),
             is_bedroom_sixth_flaw: true,

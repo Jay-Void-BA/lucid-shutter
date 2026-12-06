@@ -4,17 +4,21 @@ use bevy::input::mouse::MouseMotion;
 use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, PrimaryWindow};
-use dream_core::blueprint::ChunkCoord;
-use dream_core::flaw::AwakeningKind;
+use dream_core::auth::TouchControlScheme;
+use dream_core::blueprint::{ChunkCoord, NonEuclideanEffect};
 use dream_core::logging::{log_event, LogLevel};
+use dream_core::narrative::{
+    offline_non_euclidean_taunt, offline_stamina_taunt, offline_void_breach_line, EndingKind,
+};
 use dream_core::stamina::MovementEffort;
 
 use crate::app_state::{
-    GameSession, GameState, LogPanelState, LucidCameraState, ToastNotice, TouchControls,
+    CommsOverlayState, GameSession, GameState, LogPanelState, LucidCameraState, ToastNotice,
+    TouchControls, TouchRole, TouchZoneKind,
 };
 use crate::audio::{play_sfx, ProceduralSfx};
 use crate::runtime_bridge::RuntimeBridge;
-use crate::world_render::WallCollider;
+use crate::world_render::{WallCollider, WeepingProp};
 
 #[derive(Component)]
 pub struct PlayerRig {
@@ -25,6 +29,10 @@ pub struct PlayerRig {
 
 #[derive(Component)]
 pub struct MainCamera;
+
+/// Marker placed on every mobile Touch HUD zone so multi-touch hit-testing is pixel-exact.
+#[derive(Component, Clone, Copy)]
+pub struct TouchZoneMarker(pub TouchZoneKind);
 
 pub fn setup_player_and_camera(mut commands: Commands) {
     commands
@@ -47,7 +55,7 @@ pub fn setup_player_and_camera(mut commands: Commands) {
                 }),
                 DistanceFog {
                     color: Color::srgba(0.84, 0.88, 0.90, 1.0),
-                    falloff: FogFalloff::Exponential { density: 0.042 },
+                    falloff: FogFalloff::Exponential { density: 0.044 },
                     ..default()
                 },
             ));
@@ -68,13 +76,16 @@ pub fn reset_player_transform(
     }
 }
 
-/// Manage desktop cursor pointer lock cleanly across game states and modal overlays.
+/// Manage desktop cursor pointer lock cleanly across game states, comms, and overlays.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_cursor_lock(
     state: Res<State<GameState>>,
     log_panel: Res<LogPanelState>,
+    comms: Res<CommsOverlayState>,
     touch: Res<TouchControls>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
+    ui_interactions: Query<&Interaction, With<Button>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let Ok(mut window) = windows.get_single_mut() else {
@@ -82,6 +93,7 @@ pub fn sync_cursor_lock(
     };
     let in_playable_3d = matches!(*state.get(), GameState::Playing | GameState::Bedroom)
         && !log_panel.visible
+        && !comms.open
         && !touch.show_touch_hud;
 
     if !in_playable_3d {
@@ -93,7 +105,15 @@ pub fn sync_cursor_lock(
     if keys.just_pressed(KeyCode::Escape) {
         window.cursor_options.grab_mode = CursorGrabMode::None;
         window.cursor_options.visible = true;
-    } else if mouse_buttons.just_pressed(MouseButton::Left)
+        return;
+    }
+
+    let clicked_ui = ui_interactions
+        .iter()
+        .any(|i| matches!(i, Interaction::Pressed | Interaction::Hovered));
+
+    if mouse_buttons.just_pressed(MouseButton::Left)
+        && !clicked_ui
         && window.cursor_options.grab_mode == CursorGrabMode::None
     {
         #[cfg(target_os = "windows")]
@@ -108,69 +128,210 @@ pub fn sync_cursor_lock(
     }
 }
 
-/// Capture touch gestures for Android / iOS virtual left joystick and right-side look pad.
+/// True 3+ finger multi-touch handler (Minecraft Bedrock-inspired):
+/// - Supports simultaneous Movement (Joystick w/ push-sprint OR slide-able D-Pad) + Look Drag
+///   + Action buttons (Camera, Shutter, Sprint, Comms, Menu, Log) on independent finger IDs!
+#[allow(clippy::too_many_arguments)]
 pub fn read_mobile_touch_input(
+    time: Res<Time>,
     state: Res<State<GameState>>,
+    log_panel: Res<LogPanelState>,
+    comms: Res<CommsOverlayState>,
+    session: Res<GameSession>,
+    mut cam_state: ResMut<LucidCameraState>,
     mut touch_events: EventReader<TouchInput>,
     mut touch: ResMut<TouchControls>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    zones: Query<(&TouchZoneMarker, &GlobalTransform, &ComputedNode, &ViewVisibility)>,
 ) {
     touch.look_delta = Vec2::ZERO;
-    if !matches!(*state.get(), GameState::Playing | GameState::Bedroom) {
+    if touch.hud_touch_debounce > 0.0 {
+        touch.hud_touch_debounce = (touch.hud_touch_debounce - time.delta_secs()).max(0.0);
+    }
+    touch.show_touch_hud = cfg!(any(target_os = "android", target_os = "ios"))
+        || touch.hardware_touch_detected
+        || session.config.touch.force_show_touch_hud;
+
+    if !matches!(*state.get(), GameState::Playing | GameState::Bedroom)
+        || log_panel.visible
+        || comms.open
+    {
+        touch.active_fingers.clear();
         touch.move_axis = Vec2::ZERO;
-        touch.move_touch_id = None;
-        touch.look_touch_id = None;
+        touch.joystick_visual_offset = Vec2::ZERO;
+        touch.joystick_auto_sprint = false;
+        touch_events.clear();
         return;
     }
 
-    let width = windows.get_single().map(|w| w.width()).unwrap_or(1280.0);
-    let height = windows.get_single().map(|w| w.height()).unwrap_or(720.0);
+    let (win_w, scale_factor) = windows
+        .get_single()
+        .map(|w| (w.width(), w.scale_factor()))
+        .unwrap_or((1280.0, 1.0));
+
+    let hit_zone = |logical_pos: Vec2| -> Option<TouchZoneKind> {
+        let phys = logical_pos * scale_factor;
+        for (marker, gtf, computed, vis) in &zones {
+            if !vis.get() {
+                continue;
+            }
+            let size = computed.size();
+            if size.x <= 1.0 || size.y <= 1.0 {
+                continue;
+            }
+            let rect = Rect::from_center_size(gtf.translation().xy(), size);
+            if rect.contains(phys) {
+                return Some(marker.0);
+            }
+        }
+        None
+    };
+
+    let dpad_dir_for = |zone: TouchZoneKind| -> Option<(Vec2, bool)> {
+        match zone {
+            TouchZoneKind::DPadUp => Some((Vec2::new(0.0, -1.0), false)),
+            TouchZoneKind::DPadDown => Some((Vec2::new(0.0, 1.0), false)),
+            TouchZoneKind::DPadLeft => Some((Vec2::new(-1.0, 0.0), false)),
+            TouchZoneKind::DPadRight => Some((Vec2::new(1.0, 0.0), false)),
+            TouchZoneKind::DPadSprint => Some((Vec2::new(0.0, -1.0), true)),
+            _ => None,
+        }
+    };
+
+    let left_handed = session.config.touch.left_handed;
+    let scheme = session.config.touch.scheme;
 
     for ev in touch_events.read() {
+        touch.hardware_touch_detected = true;
         touch.show_touch_hud = true;
-        // Ignore touches on the bottom-right touch button cluster or top HUD bar.
-        let in_top_bar = ev.position.y < 84.0;
-        let in_right_buttons = ev.position.x > width * 0.74 && ev.position.y > height * 0.56;
-
         match ev.phase {
             TouchPhase::Started => {
-                if in_top_bar || in_right_buttons {
-                    continue;
-                }
-                if ev.position.x < width * 0.45 && touch.move_touch_id.is_none() {
-                    touch.move_touch_id = Some(ev.id);
-                    touch.move_origin = ev.position;
-                    touch.move_axis = Vec2::ZERO;
-                } else if ev.position.x >= width * 0.45 && touch.look_touch_id.is_none() {
-                    touch.look_touch_id = Some(ev.id);
-                    touch.look_last = ev.position;
+                if let Some(zone) = hit_zone(ev.position) {
+                    if let Some((dir, sprint)) = dpad_dir_for(zone) {
+                        touch
+                            .active_fingers
+                            .insert(ev.id, TouchRole::DPad { dir, sprint });
+                    } else if zone == TouchZoneKind::JoystickPad {
+                        touch
+                            .active_fingers
+                            .insert(ev.id, TouchRole::Joystick { origin: ev.position });
+                    } else {
+                        // Instant multi-touch action triggers (work while moving & looking!)
+                        match zone {
+                            TouchZoneKind::BtnSprint => {
+                                touch.sprint_toggled = !touch.sprint_toggled;
+                            }
+                            TouchZoneKind::BtnCamera => {
+                                cam_state.raised = !cam_state.raised;
+                            }
+                            TouchZoneKind::BtnShutter => {
+                                touch.pending_shutter_tap = true;
+                            }
+                            TouchZoneKind::BtnComms => {
+                                touch.pending_comms_tap = true;
+                                touch.hud_touch_debounce = 0.28;
+                            }
+                            TouchZoneKind::BtnMenu => {
+                                touch.pending_menu_tap = true;
+                                touch.hud_touch_debounce = 0.28;
+                            }
+                            TouchZoneKind::BtnLog => {
+                                touch.pending_log_tap = true;
+                                touch.hud_touch_debounce = 0.28;
+                            }
+                            _ => {}
+                        }
+                        touch.active_fingers.insert(ev.id, TouchRole::Action(zone));
+                    }
+                } else {
+                    // Open-area touch: if in Joystick mode on the movement half and no move finger
+                    // active, spawn floating joystick; otherwise allocate a Look finger!
+                    let in_move_half = if left_handed {
+                        ev.position.x > win_w * 0.58
+                    } else {
+                        ev.position.x < win_w * 0.42
+                    };
+                    let has_move_finger = touch
+                        .active_fingers
+                        .values()
+                        .any(|r| matches!(r, TouchRole::Joystick { .. } | TouchRole::DPad { .. }));
+                    if scheme == TouchControlScheme::Joystick && in_move_half && !has_move_finger {
+                        touch
+                            .active_fingers
+                            .insert(ev.id, TouchRole::Joystick { origin: ev.position });
+                    } else {
+                        touch
+                            .active_fingers
+                            .insert(ev.id, TouchRole::Look { last: ev.position });
+                    }
                 }
             }
             TouchPhase::Moved => {
-                if touch.move_touch_id == Some(ev.id) {
-                    let delta = (ev.position - touch.move_origin) / 72.0;
-                    touch.move_axis = delta.clamp_length_max(1.0);
-                } else if touch.look_touch_id == Some(ev.id) {
-                    let last = touch.look_last;
-                    touch.look_delta += ev.position - last;
-                    touch.look_last = ev.position;
+                if let Some(role) = touch.active_fingers.get_mut(&ev.id) {
+                    match role {
+                        TouchRole::Joystick { origin } => {
+                            let radius = 64.0 * session.config.touch.button_scale;
+                            let delta = (ev.position - *origin) / radius.max(36.0);
+                            let clamped = delta.clamp_length_max(1.0);
+                            touch.move_axis = clamped;
+                            touch.joystick_visual_offset = clamped * 36.0;
+                            // Bedrock-style push-forward auto-sprint!
+                            touch.joystick_auto_sprint = clamped.y < -0.82;
+                        }
+                        TouchRole::DPad { dir, sprint } => {
+                            // Bedrock-style finger slide seamlessly switches D-Pad direction!
+                            if let Some(zone) = hit_zone(ev.position) {
+                                if let Some((new_dir, new_sprint)) = dpad_dir_for(zone) {
+                                    *dir = new_dir;
+                                    *sprint = new_sprint;
+                                }
+                            }
+                        }
+                        TouchRole::Look { last } => {
+                            let prev = *last;
+                            touch.look_delta += ev.position - prev;
+                            *last = ev.position;
+                        }
+                        TouchRole::Action(_) => {}
+                    }
                 }
             }
             TouchPhase::Ended | TouchPhase::Canceled => {
-                if touch.move_touch_id == Some(ev.id) {
-                    touch.move_touch_id = None;
-                    touch.move_axis = Vec2::ZERO;
-                }
-                if touch.look_touch_id == Some(ev.id) {
-                    touch.look_touch_id = None;
+                if let Some(removed) = touch.active_fingers.remove(&ev.id) {
+                    if matches!(removed, TouchRole::Joystick { .. }) {
+                        touch.move_axis = Vec2::ZERO;
+                        touch.joystick_visual_offset = Vec2::ZERO;
+                        touch.joystick_auto_sprint = false;
+                    }
                 }
             }
         }
     }
+
+    // Aggregate active D-Pad finger if present
+    let mut dpad_axis = Vec2::ZERO;
+    let mut dpad_sprint = false;
+    let mut has_joystick = false;
+    for role in touch.active_fingers.values() {
+        match *role {
+            TouchRole::DPad { dir, sprint } => {
+                dpad_axis += dir;
+                dpad_sprint |= sprint;
+            }
+            TouchRole::Joystick { .. } => {
+                has_joystick = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_joystick {
+        touch.move_axis = dpad_axis.clamp_length_max(1.0);
+        touch.joystick_auto_sprint = dpad_sprint;
+    }
 }
 
-/// First-person locomotion, collision, realistic human stamina physiology, camera breathing sway,
-/// dream streaming, and Void Breach awakening detection.
+/// First-person locomotion, wall collision, realistic human stamina, Non-Euclidean spatial loops,
+/// camera breathing sway, dream streaming, and Void Breach awakening.
 #[allow(clippy::too_many_arguments)]
 pub fn update_player_and_dream(
     mut commands: Commands,
@@ -180,9 +341,12 @@ pub fn update_player_and_dream(
     keys: Res<ButtonInput<KeyCode>>,
     mut mouse_motion: EventReader<MouseMotion>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    touch: Res<TouchControls>,
-    cam_state: Res<LucidCameraState>,
-    log_panel: Res<LogPanelState>,
+    (touch, cam_state, log_panel, comms): (
+        Res<TouchControls>,
+        Res<LucidCameraState>,
+        Res<LogPanelState>,
+        Res<CommsOverlayState>,
+    ),
     mut session: ResMut<GameSession>,
     (mut toast, mut sfx): (ResMut<ToastNotice>, ResMut<ProceduralSfx>),
     bridge: Res<RuntimeBridge>,
@@ -196,8 +360,17 @@ pub fn update_player_and_dream(
     if toast.timer > 0.0 {
         toast.timer = (toast.timer - dt).max(0.0);
     }
+    if session.narrative.broadcast_timer > 0.0 {
+        session.narrative.broadcast_timer = (session.narrative.broadcast_timer - dt).max(0.0);
+    }
+    if session.narrative.stamina_taunt_cooldown > 0.0 {
+        session.narrative.stamina_taunt_cooldown =
+            (session.narrative.stamina_taunt_cooldown - dt).max(0.0);
+    }
+    if session.spatial_loop_cooldown > 0.0 {
+        session.spatial_loop_cooldown = (session.spatial_loop_cooldown - dt).max(0.0);
+    }
 
-    // Gentle title/settings background drift.
     if matches!(current_state, GameState::Title | GameState::Settings) {
         let t = time.elapsed_secs();
         if let Ok((_, mut rig_tf)) = rig_q.get_single_mut() {
@@ -218,13 +391,16 @@ pub fn update_player_and_dream(
                 1.0,
             );
             fog.falloff = FogFalloff::Exponential {
-                density: 0.042 + whiteout * 0.14,
+                density: 0.044 + whiteout * 0.14,
             };
         }
         return;
     }
 
-    if !matches!(current_state, GameState::Playing | GameState::Bedroom) || log_panel.visible {
+    if !matches!(current_state, GameState::Playing | GameState::Bedroom)
+        || log_panel.visible
+        || comms.open
+    {
         return;
     }
 
@@ -232,7 +408,7 @@ pub fn update_player_and_dream(
         return;
     };
 
-    // 1) Look rotation (desktop locked mouse + mobile right-pad drag)
+    // 1) Look rotation (desktop locked mouse + multi-touch look finger)
     let locked = windows
         .get_single()
         .map(|w| w.cursor_options.grab_mode != CursorGrabMode::None)
@@ -247,12 +423,13 @@ pub fn update_player_and_dream(
         mouse_motion.clear();
     }
     if touch.look_delta.length_squared() > 0.0 {
-        rig.yaw -= touch.look_delta.x * 0.0045;
+        let ts = session.config.touch.look_sensitivity;
+        rig.yaw -= touch.look_delta.x * ts;
         rig.pitch =
-            (rig.pitch - touch.look_delta.y * 0.0045).clamp(-FRAC_PI_2 + 0.12, FRAC_PI_2 - 0.12);
+            (rig.pitch - touch.look_delta.y * ts).clamp(-FRAC_PI_2 + 0.12, FRAC_PI_2 - 0.12);
     }
 
-    // 2) Movement intent (WASD + mobile virtual joystick)
+    // 2) Movement intent (WASD + multi-touch joystick/D-Pad)
     let mut wish = Vec2::ZERO;
     if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
         wish.y += 1.0;
@@ -276,7 +453,8 @@ pub fn update_player_and_dream(
         && !cam_state.raised
         && (keys.pressed(KeyCode::ShiftLeft)
             || keys.pressed(KeyCode::ShiftRight)
-            || touch.sprint_toggled);
+            || touch.sprint_toggled
+            || touch.joystick_auto_sprint);
 
     let requested_effort = if !is_moving {
         MovementEffort::Idle
@@ -292,22 +470,20 @@ pub fn update_player_and_dream(
     let assim = session.progress.assimilation;
     let actual_effort = session.stamina.tick(dt, requested_effort, diff, assim);
     if !was_exhausted && session.stamina.exhausted {
+        let lang = session.config.language;
+        let line = offline_stamina_taunt(session.stamina.heart_rate_bpm, true, lang);
+        if session.narrative.stamina_taunt_cooldown <= 0.0 {
+            session.narrative.push_broadcast(line, 6.5);
+            session.narrative.stamina_taunt_cooldown = 18.0;
+            play_sfx(&mut commands, sfx.intercom.clone());
+        }
         toast.show(
-            "EXHAUSTED — Catch your breath (stand still to recover fastest)",
+            "EXHAUSTED — Stand still to recover breath fastest",
             Color::srgb(1.0, 0.45, 0.35),
             2.6,
         );
-        log_event(
-            LogLevel::Debug,
-            "stamina",
-            format!(
-                "player exhausted (hr={:.0} BPM)",
-                session.stamina.heart_rate_bpm
-            ),
-        );
     }
 
-    // Heartbeat audio cue when fatigued or heart rate exceeds ~138 BPM
     if session.stamina.exhausted || session.stamina.heart_rate_bpm > 138.0 {
         sfx.heartbeat_timer -= dt;
         if sfx.heartbeat_timer <= 0.0 {
@@ -317,7 +493,7 @@ pub fn update_player_and_dream(
         }
     }
 
-    // 4) Move player with backlash drag & wall AABB slide collision
+    // 4) Locomotion & slide-friendly wall collision (with penetration safety!)
     let base_walk_speed = 4.4;
     let speed_mult = session
         .stamina
@@ -338,12 +514,11 @@ pub fn update_player_and_dream(
         rig.bob_phase += dt * (7.5 * speed_mult);
     }
 
-    let radius = 0.38;
+    let radius = 0.36;
     let mut next_x = rig_tf.translation.x + delta_xz.x;
     let mut next_z = rig_tf.translation.z + delta_xz.y;
 
     for wall in &colliders {
-        // Test X axis
         if next_x + radius > wall.min.x
             && next_x - radius < wall.max.x
             && rig_tf.translation.z + radius > wall.min.y
@@ -351,7 +526,6 @@ pub fn update_player_and_dream(
         {
             next_x = rig_tf.translation.x;
         }
-        // Test Z axis
         if next_x + radius > wall.min.x
             && next_x - radius < wall.max.x
             && next_z + radius > wall.min.y
@@ -376,7 +550,38 @@ pub fn update_player_and_dream(
         };
     rig_tf.rotation = Quat::from_rotation_y(rig.yaw);
 
-    // 5) Camera pitch + physiological breathing sway + zoom/backlash FOV & fog
+    // 5) Non-Euclidean Spatial Loop Trap (seamless hallway folding!)
+    if current_state == GameState::Playing && session.spatial_loop_cooldown <= 0.0 {
+        let cur_chunk = ChunkCoord::from_world(rig_tf.translation.x, rig_tf.translation.z);
+        let is_loop = session
+            .director
+            .chunks
+            .get(&cur_chunk)
+            .and_then(|c| c.blueprint.as_ref())
+            .is_some_and(|b| b.non_euclidean == NonEuclideanEffect::LoopCorridor);
+        if is_loop {
+            let [_cx, cz] = cur_chunk.world_center();
+            let fwd_z = -rig.yaw.cos();
+            if rig_tf.translation.z < cz - 2.6 && fwd_z < -0.5 {
+                // Seamlessly fold player backward inside the same corridor!
+                rig_tf.translation.z += 5.0;
+                session.spatial_loop_cooldown = 4.0;
+                play_sfx(&mut commands, sfx.spatial_fold.clone());
+                let line = offline_non_euclidean_taunt(session.config.language);
+                session.narrative.push_broadcast(line, 5.5);
+                log_event(
+                    LogLevel::Info,
+                    "non_euclidean",
+                    format!(
+                        "spatial loop folded player inside ({}, {})",
+                        cur_chunk.x, cur_chunk.z
+                    ),
+                );
+            }
+        }
+    }
+
+    // 6) Camera pitch + physiological breathing sway + zoom/backlash FOV & fog
     let sway_amp = session.stamina.camera_sway_amplitude();
     let breath = session.stamina.breath_phase;
     let sway_pitch = breath.sin() * sway_amp;
@@ -412,7 +617,7 @@ pub fn update_player_and_dream(
                 .get(&session.current_chunk)
                 .and_then(|c| c.blueprint.as_ref())
                 .map(|b| b.fog_density)
-                .unwrap_or(0.042);
+                .unwrap_or(0.044);
             let density = base_fog + backlash_pulse * 0.05 + (assim / 100.0) * 0.02;
             fog.falloff = FogFalloff::Exponential { density };
             fog.color = Color::srgba(
@@ -424,10 +629,10 @@ pub fn update_player_and_dream(
         }
     }
 
-    // 6) In Dream Playing mode, tick DreamDirector for streaming, behind-the-back rewrites,
-    //    and Void Breach awakening when outrunning the AI!
+    // 7) DreamDirector streaming, behind-the-back Non-Euclidean rewrites, and Void Breach!
     if current_state == GameState::Playing {
         session.progress.elapsed_secs += dt;
+        session.director.act = session.narrative.act;
         let player_xz = [rig_tf.translation.x, rig_tf.translation.z];
         let fwd_xz = [-rig.yaw.sin(), -rig.yaw.cos()];
         session.current_chunk = ChunkCoord::from_world(player_xz[0], player_xz[1]);
@@ -456,6 +661,9 @@ pub fn update_player_and_dream(
                 neighbors,
                 session.seed,
                 session.config.difficulty,
+                session.narrative.act,
+                session.narrative.subject_number,
+                session.archive.clone(),
             );
         }
 
@@ -471,10 +679,59 @@ pub fn update_player_and_dream(
         }
 
         if tick_out.void_breach_triggered {
-            session.progress.awakening = Some(AwakeningKind::VoidBreach);
+            session.progress.ending = Some(EndingKind::VoidBreach);
             session.awakening_timer = 0.0;
+            let panic_line =
+                offline_void_breach_line(session.narrative.subject_number, session.config.language);
+            session.narrative.push_broadcast(panic_line, 12.0);
             play_sfx(&mut commands, sfx.awaken.clone());
             next_state.set(GameState::Awakening);
+        }
+    }
+}
+
+/// Gaze-locked Non-Euclidean "Weeping" props: silently creep closer ONLY while outside your FOV!
+pub fn update_weeping_props(
+    time: Res<Time>,
+    state: Res<State<GameState>>,
+    rig_q: Query<(&PlayerRig, &Transform), Without<WeepingProp>>,
+    mut weeping_q: Query<(&mut WeepingProp, &mut Transform, &GlobalTransform)>,
+) {
+    if *state.get() != GameState::Playing {
+        return;
+    }
+    let Ok((rig, rig_tf)) = rig_q.get_single() else {
+        return;
+    };
+    let dt = time.delta_secs();
+    let player_xz = Vec2::new(rig_tf.translation.x, rig_tf.translation.z);
+    let fwd = Vec2::new(-rig.yaw.sin(), -rig.yaw.cos());
+
+    for (mut weep, mut local_tf, gtf) in &mut weeping_q {
+        weep.cooldown -= dt;
+        if weep.cooldown > 0.0 {
+            continue;
+        }
+        let world_pos = gtf.translation();
+        let to_prop = Vec2::new(world_pos.x, world_pos.z) - player_xz;
+        let dist = to_prop.length();
+        if dist < 2.1 || dist > 11.5 {
+            continue;
+        }
+        let dot = to_prop.normalize_or_zero().dot(fwd);
+        // Strictly behind the player's camera view -> silently slide closer OR distort scale!
+        if dot < -0.22 {
+            weep.cooldown = 0.95;
+            if weep.scale_warp {
+                let next_scale = if local_tf.scale.x < 1.55 { 1.85 } else { 0.52 };
+                local_tf.scale = Vec3::splat(next_scale);
+            } else {
+                let step = (-to_prop.normalize_or_zero()) * 0.72;
+                local_tf.translation.x = (local_tf.translation.x + step.x).clamp(-4.4, 4.4);
+                local_tf.translation.z = (local_tf.translation.z + step.y).clamp(-4.4, 4.4);
+                let look_yaw = (-to_prop.x).atan2(-to_prop.y);
+                local_tf.rotation = Quat::from_rotation_y(look_yaw);
+            }
         }
     }
 }
