@@ -196,7 +196,7 @@ fn build_checker_texture(a: [u8; 4], b: [u8; 4], cell: usize) -> Image {
     let mut data = Vec::with_capacity(size * size * 4);
     for y in 0..size {
         for x in 0..size {
-            let even = ((x / cell) + (y / cell)) % 2 == 0;
+            let even = ((x / cell) + (y / cell)).is_multiple_of(2);
             let px = if even { a } else { b };
             data.extend_from_slice(&px);
         }
@@ -856,7 +856,7 @@ fn spawn_prop_geometry(
 }
 
 /// Animate weaving chunk materialization, floating anomalies, backwards clocks, and awakening peel.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn animate_dream_world(
     time: Res<Time>,
     state: Res<State<GameState>>,
