@@ -278,6 +278,9 @@ jobs:
           mkdir -p Payload ../../dist
           cp -R build/LucidShutter.app Payload/LucidShutter.app
           zip -qry ../../dist/lucid-shutter-ios-arm64-unsigned.ipa Payload
+          ls -lh ../../dist/lucid-shutter-ios-arm64-unsigned.ipa
+          IPA_SIZE=$(stat -f%z ../../dist/lucid-shutter-ios-arm64-unsigned.ipa)
+          test "$IPA_SIZE" -gt 5000000
 
       - name: Upload iOS unsigned IPA
         uses: actions/upload-artifact@v4

@@ -27,7 +27,7 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-ObjC"
-          - "-llucid_shutter"
+          - "$(PROJECT_DIR)/../../target/aarch64-apple-ios/release/liblucid_shutter.a"
           - "-liconv"
           - "-lz"
           - "-lc++"
