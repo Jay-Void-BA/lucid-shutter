@@ -14,7 +14,8 @@ name = "lucid-shutter"
 path = "src/main.rs"
 
 [dependencies]
-bevy = "0.15"
+base64 = "0.22"
+bevy = { version = "0.15", features = ["wav"] }
 crossbeam-channel = "0.5"
 dream-core = { path = "../dream-core" }
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -1,0 +1,520 @@
+use std::io::Cursor;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use bevy::prelude::*;
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use dream_core::blueprint::AnomalyKind;
+use dream_core::director::ChunkLifecycle;
+use dream_core::flaw::{
+    evaluate_capture_hybrid, CaptureTargetSnapshot, FlawCategory, FlawEvidence, JudgeOutcome,
+};
+use dream_core::logging::{log_event, LogLevel};
+
+use crate::app_state::{
+    GameSession, GameState, LogPanelState, LucidCameraState, ToastNotice, TouchControls,
+};
+use crate::audio::{play_sfx, ProceduralSfx};
+use crate::player::MainCamera;
+use crate::runtime_bridge::RuntimeBridge;
+use crate::world_render::InspectableTarget;
+
+/// Marker for the 3D handheld camera viewmodel attached to `MainCamera`.
+#[derive(Component)]
+pub struct HandheldCameraModel;
+
+/// Spawn the 3D handheld camera rig as a child of `MainCamera`.
+pub fn attach_handheld_camera(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    cam_q: Query<Entity, Added<MainCamera>>,
+) {
+    let Ok(cam_entity) = cam_q.get_single() else {
+        return;
+    };
+
+    let body_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.14, 0.15, 0.18),
+        perceptual_roughness: 0.45,
+        metallic: 0.3,
+        ..default()
+    });
+    let lens_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.65, 0.70, 0.76),
+        metallic: 0.85,
+        perceptual_roughness: 0.2,
+        ..default()
+    });
+    let glass_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.08, 0.24, 0.34),
+        emissive: LinearRgba::new(0.05, 0.22, 0.32, 1.0),
+        perceptual_roughness: 0.08,
+        ..default()
+    });
+    let led_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.95, 0.22, 0.22),
+        emissive: LinearRgba::new(1.8, 0.2, 0.2, 1.0),
+        ..default()
+    });
+
+    commands.entity(cam_entity).with_children(|parent| {
+        parent
+            .spawn((
+                HandheldCameraModel,
+                Transform::from_xyz(0.32, -0.26, -0.52),
+                Visibility::default(),
+            ))
+            .with_children(|cam| {
+                // Camera body
+                cam.spawn((
+                    Mesh3d(meshes.add(Cuboid::new(0.24, 0.14, 0.11))),
+                    MeshMaterial3d(body_mat.clone()),
+                ));
+                // Top viewfinder prism
+                cam.spawn((
+                    Mesh3d(meshes.add(Cuboid::new(0.10, 0.05, 0.08))),
+                    MeshMaterial3d(body_mat),
+                    Transform::from_xyz(0.0, 0.09, 0.0),
+                ));
+                // Lens barrel pointing forward (-Z)
+                cam.spawn((
+                    Mesh3d(meshes.add(Cylinder::new(0.055, 0.08))),
+                    MeshMaterial3d(lens_mat),
+                    Transform::from_xyz(0.0, 0.0, -0.07)
+                        .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                ));
+                // Front optical glass
+                cam.spawn((
+                    Mesh3d(meshes.add(Cylinder::new(0.044, 0.015))),
+                    MeshMaterial3d(glass_mat),
+                    Transform::from_xyz(0.0, 0.0, -0.11)
+                        .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                ));
+                // Recording LED dot
+                cam.spawn((
+                    Mesh3d(meshes.add(Sphere::new(0.011))),
+                    MeshMaterial3d(led_mat),
+                    Transform::from_xyz(0.09, 0.045, 0.055),
+                ));
+            });
+    });
+}
+
+/// Update handheld camera raising, breathing sway, live reticle scanning, and shutter triggers.
+#[allow(clippy::too_many_arguments)]
+pub fn update_lucid_camera(
+    mut commands: Commands,
+    time: Res<Time>,
+    state: Res<State<GameState>>,
+    mut next_state: ResMut<NextState<GameState>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    log_panel: Res<LogPanelState>,
+    touch: Res<TouchControls>,
+    mut cam_state: ResMut<LucidCameraState>,
+    mut session: ResMut<GameSession>,
+    mut toast: ResMut<ToastNotice>,
+    sfx: Res<ProceduralSfx>,
+    cam_q: Query<&GlobalTransform, With<MainCamera>>,
+    mut model_q: Query<(&mut Transform, &mut Visibility), With<HandheldCameraModel>>,
+    targets_q: Query<(&GlobalTransform, &InspectableTarget)>,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.1);
+    if cam_state.flash_timer > 0.0 {
+        cam_state.flash_timer = (cam_state.flash_timer - dt).max(0.0);
+    }
+
+    let playable = matches!(*state.get(), GameState::Playing | GameState::Bedroom);
+    if let Ok((mut model_tf, mut vis)) = model_q.get_single_mut() {
+        *vis = if playable {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+        if playable {
+            let target_blend = if cam_state.raised { 1.0 } else { 0.0 };
+            cam_state.aim_blend += (target_blend - cam_state.aim_blend) * (dt * 10.0).min(1.0);
+            let hip = Vec3::new(0.32, -0.26, -0.52);
+            let raised = Vec3::new(0.0, -0.22, -0.34);
+            let sway = session.stamina.camera_sway_amplitude() * 1.4;
+            let phase = session.stamina.breath_phase;
+            let offset = Vec3::new(phase.cos() * sway * 0.4, phase.sin() * sway * 0.6, 0.0);
+            model_tf.translation = hip.lerp(raised, cam_state.aim_blend) + offset;
+        }
+    }
+
+    if !playable || log_panel.visible {
+        return;
+    }
+
+    // Desktop raise/lower camera toggle (Right-Click or Q)
+    if keys.just_pressed(KeyCode::KeyQ) || mouse.just_pressed(MouseButton::Right) {
+        cam_state.raised = !cam_state.raised;
+    }
+
+    // Raycast along camera center to scan live target in viewfinder
+    let Ok(cam_gtf) = cam_q.get_single() else {
+        return;
+    };
+    let ray_origin = cam_gtf.translation();
+    let ray_dir = cam_gtf.forward().as_vec3();
+
+    let hit = raycast_inspectable(ray_origin, ray_dir, 16.0, &targets_q);
+    if let Some(target) = &hit {
+        let kind_label = target
+            .prop_kind
+            .map(|k| k.label())
+            .unwrap_or("Dream Frontier Seam");
+        cam_state.scanned_label = if target.is_bedroom_sixth_flaw {
+            format!("REALITY OBJECT: {kind_label} (Something feels off...)")
+        } else if let Some(chunk) = session.director.chunks.get(&target.chunk) {
+            match chunk.lifecycle {
+                ChunkLifecycle::Pending => "WARNING: UNWOVEN AI VOID SEAM".to_string(),
+                ChunkLifecycle::Weaving { progress } => {
+                    format!("GENERATING TERRAIN ({:.0}%)", progress * 100.0)
+                }
+                ChunkLifecycle::Settled => format!("TARGET: {kind_label}"),
+            }
+        } else {
+            format!("TARGET: {kind_label}")
+        };
+        cam_state.scanned_sign_text = target.sign_text.clone();
+    } else {
+        cam_state.scanned_label = "SCANNING LIMINAL SPACE...".to_string();
+        cam_state.scanned_sign_text = None;
+    }
+
+    // Desktop shutter trigger (Left-Click while raised or Space while raised)
+    let shutter_pressed = cam_state.raised
+        && !touch.show_touch_hud
+        && (mouse.just_pressed(MouseButton::Left) || keys.just_pressed(KeyCode::Space));
+    if shutter_pressed {
+        fire_lucid_shutter(
+            &mut commands,
+            *state.get(),
+            &mut next_state,
+            &mut cam_state,
+            &mut session,
+            &mut toast,
+            &sfx,
+            hit,
+        );
+    }
+}
+
+/// Fire the handheld Lucid Camera shutter (shared by desktop keys and mobile SHUTTER button).
+#[allow(clippy::too_many_arguments)]
+pub fn fire_lucid_shutter(
+    commands: &mut Commands,
+    current_state: GameState,
+    next_state: &mut NextState<GameState>,
+    cam_state: &mut LucidCameraState,
+    session: &mut GameSession,
+    toast: &mut ToastNotice,
+    sfx: &ProceduralSfx,
+    hit: Option<InspectableTarget>,
+) {
+    cam_state.flash_timer = 0.28;
+    play_sfx(commands, sfx.shutter.clone());
+
+    if current_state == GameState::Bedroom {
+        if hit.as_ref().is_some_and(|t| t.is_bedroom_sixth_flaw) {
+            session.progress.sixth_flaw_found = true;
+            play_sfx(commands, sfx.confirm.clone());
+            toast.show(
+                "FLAW #6 LOGGED — ARE YOU SURE YOU WOKE UP?",
+                Color::srgb(0.95, 0.35, 0.40),
+                12.0,
+            );
+            log_event(
+                LogLevel::Info,
+                "bedroom",
+                "player captured the hidden 6th flaw in the morning bedroom!",
+            );
+        } else {
+            toast.show(
+                "Morning light feels warm... yet check the calendar, clock, or shadow.",
+                Color::srgb(0.85, 0.85, 0.90),
+                3.0,
+            );
+        }
+        return;
+    }
+
+    let chunk_coord = hit
+        .as_ref()
+        .map(|t| t.chunk)
+        .unwrap_or(session.current_chunk);
+    let managed = session.director.chunks.get(&chunk_coord);
+    let chunk_state = managed.map(|c| c.lifecycle).unwrap_or(ChunkLifecycle::Pending);
+    let chunk_was_mutated = managed.map(|c| c.mutated_count > 0).unwrap_or(false);
+    let ambient_note = managed
+        .and_then(|c| c.blueprint.as_ref())
+        .map(|b| b.ambient_note.clone())
+        .unwrap_or_else(|| session.current_ambient.clone());
+
+    let default_tag = if matches!(chunk_state, ChunkLifecycle::Pending | ChunkLifecycle::Weaving { .. })
+    {
+        FlawCategory::WeavingGlitch
+    } else if let Some(ref t) = hit {
+        match t.anomaly {
+            AnomalyKind::WeavingGlitch => FlawCategory::WeavingGlitch,
+            AnomalyKind::SemanticPlaque => FlawCategory::SemanticViolation,
+            AnomalyKind::NonEuclideanShift => FlawCategory::NonEuclideanMutation,
+            _ if t.anomaly.is_physical_anomaly() => FlawCategory::PhysicalAnomaly,
+            _ if chunk_was_mutated => FlawCategory::NonEuclideanMutation,
+            _ => FlawCategory::PhysicalAnomaly,
+        }
+    } else {
+        FlawCategory::PhysicalAnomaly
+    };
+
+    let snapshot = CaptureTargetSnapshot {
+        chunk: chunk_coord,
+        chunk_state,
+        prop_id: hit.as_ref().and_then(|t| t.prop_id.clone()),
+        prop_kind: hit.as_ref().and_then(|t| t.prop_kind),
+        prop_anomaly: hit.as_ref().map(|t| t.anomaly).unwrap_or(AnomalyKind::None),
+        prop_text: hit.as_ref().and_then(|t| t.sign_text.clone()),
+        flaw_hint: hit.as_ref().and_then(|t| t.flaw_hint.clone()),
+        chunk_was_mutated,
+        chunk_ambient_note: ambient_note,
+        player_tag: default_tag,
+        player_reason: String::new(),
+        screenshot_png_base64: None,
+    };
+
+    cam_state.selected_tag = default_tag;
+    cam_state.reason_input.clear();
+    cam_state.pending_capture = Some(snapshot);
+    cam_state.awaiting_ai_judge = false;
+
+    // Capture a live GPU frame screenshot if external Vision AI is active.
+    if session.config.is_external_ai_ready() && session.config.vision_enabled {
+        cam_state.awaiting_screenshot = true;
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(on_screenshot_captured);
+    } else {
+        cam_state.awaiting_screenshot = false;
+    }
+
+    next_state.set(GameState::Judging);
+}
+
+fn on_screenshot_captured(
+    trigger: Trigger<ScreenshotCaptured>,
+    mut cam_state: ResMut<LucidCameraState>,
+) {
+    cam_state.awaiting_screenshot = false;
+    let img = trigger.event().0.clone();
+    if let Ok(dyn_img) = img.try_into_dynamic() {
+        let resized = dyn_img.thumbnail(512, 512);
+        let mut buf = Cursor::new(Vec::new());
+        if resized.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
+            let encoded = STANDARD.encode(buf.into_inner());
+            if let Some(snap) = cam_state.pending_capture.as_mut() {
+                snap.screenshot_png_base64 = Some(encoded);
+            }
+            log_event(
+                LogLevel::Debug,
+                "camera",
+                "captured 512px PNG screenshot for multimodal Vision AI judge",
+            );
+        }
+    }
+}
+
+/// Evaluate the pending camera capture using hybrid local-first + external AI judging.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_pending_capture(
+    commands: &mut Commands,
+    next_state: &mut NextState<GameState>,
+    cam_state: &mut LucidCameraState,
+    session: &mut GameSession,
+    toast: &mut ToastNotice,
+    sfx: &ProceduralSfx,
+    bridge: &RuntimeBridge,
+    player_pose: Option<([f32; 2], [f32; 2])>,
+) {
+    let Some(mut snapshot) = cam_state.pending_capture.clone() else {
+        next_state.set(GameState::Playing);
+        return;
+    };
+    snapshot.player_tag = cam_state.selected_tag;
+    snapshot.player_reason = cam_state.reason_input.clone();
+
+    let outcome = evaluate_capture_hybrid(
+        &snapshot,
+        &session.progress.captured_keys,
+        session.config.is_external_ai_ready(),
+        session.config.difficulty,
+        session.progress.elapsed_secs,
+        session.progress.flaw_count() + 1,
+    );
+
+    match outcome {
+        JudgeOutcome::InstantAccepted(evidence) => {
+            apply_accepted_flaw(
+                commands, next_state, cam_state, session, toast, sfx, evidence,
+            );
+        }
+        JudgeOutcome::InstantRejected {
+            assimilation_added,
+            dream_comment,
+        } => {
+            apply_rejected_flaw(
+                commands,
+                next_state,
+                cam_state,
+                session,
+                toast,
+                sfx,
+                assimilation_added,
+                dream_comment,
+                player_pose,
+            );
+        }
+        JudgeOutcome::NeedsAiJudge(snap) => {
+            cam_state.awaiting_ai_judge = true;
+            bridge.spawn_ai_judge(session.config.clone(), snap);
+        }
+    }
+}
+
+pub fn apply_accepted_flaw(
+    commands: &mut Commands,
+    next_state: &mut NextState<GameState>,
+    cam_state: &mut LucidCameraState,
+    session: &mut GameSession,
+    toast: &mut ToastNotice,
+    sfx: &ProceduralSfx,
+    evidence: FlawEvidence,
+) {
+    let title = evidence.title.clone();
+    let comment = evidence.dream_comment.clone();
+    session.progress.record_accepted(evidence);
+    cam_state.pending_capture = None;
+    cam_state.awaiting_ai_judge = false;
+
+    let count = session.progress.flaw_count();
+    log_event(
+        LogLevel::Info,
+        "flaw",
+        format!("confirmed flaw {count}/5: {title} — {comment}"),
+    );
+
+    if session.progress.awakening.is_some() {
+        session.awakening_timer = 0.0;
+        play_sfx(commands, sfx.awaken.clone());
+        next_state.set(GameState::Awakening);
+    } else {
+        play_sfx(commands, sfx.confirm.clone());
+        toast.show(
+            format!("FLAW CONFIRMED ({count}/5): {title} — {comment}"),
+            Color::srgb(0.45, 0.96, 0.72),
+            4.5,
+        );
+        next_state.set(GameState::Playing);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_rejected_flaw(
+    commands: &mut Commands,
+    next_state: &mut NextState<GameState>,
+    cam_state: &mut LucidCameraState,
+    session: &mut GameSession,
+    toast: &mut ToastNotice,
+    sfx: &ProceduralSfx,
+    assimilation_added: f32,
+    dream_comment: String,
+    player_pose: Option<([f32; 2], [f32; 2])>,
+) {
+    cam_state.pending_capture = None;
+    cam_state.awaiting_ai_judge = false;
+    play_sfx(commands, sfx.backlash.clone());
+
+    let consumed = session.progress.apply_backlash(assimilation_added);
+    if let Some((pos, fwd)) = player_pose {
+        let _ = session.director.force_backlash_mutation(pos, fwd);
+    }
+
+    if consumed {
+        log_event(
+            LogLevel::Warn,
+            "dream",
+            "assimilation reached 100%; dream swallowed player and reset",
+        );
+        session.start_fresh_dream();
+        toast.show(
+            "ASSIMILATION 100% — The dream swallowed you. Starting a deeper cycle...",
+            Color::srgb(1.0, 0.30, 0.35),
+            5.0,
+        );
+    } else {
+        toast.show(
+            format!(
+                "FALSE CAPTURE (+{assimilation_added:.0}% Assimilation): {dream_comment}"
+            ),
+            Color::srgb(1.0, 0.40, 0.42),
+            4.2,
+        );
+    }
+    next_state.set(GameState::Playing);
+}
+
+pub fn raycast_inspectable(
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    targets: &Query<(&GlobalTransform, &InspectableTarget)>,
+) -> Option<InspectableTarget> {
+    let mut best_t = max_dist;
+    let mut best: Option<InspectableTarget> = None;
+
+    for (gtf, target) in targets.iter() {
+        let center = gtf.translation();
+        let min = center - target.half_extents;
+        let max = center + target.half_extents;
+        if let Some(t) = intersect_ray_aabb(origin, dir, min, max) {
+            if t < best_t {
+                best_t = t;
+                best = Some(target.clone());
+            }
+        }
+    }
+    best
+}
+
+fn intersect_ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = f32::INFINITY;
+    for axis in 0..3 {
+        let d = dir[axis];
+        let o = origin[axis];
+        if d.abs() < 1e-6 {
+            if o < min[axis] || o > max[axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (min[axis] - o) * inv;
+            let mut t2 = (max[axis] - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    if tmin >= 0.0 {
+        Some(tmin)
+    } else {
+        None
+    }
+}

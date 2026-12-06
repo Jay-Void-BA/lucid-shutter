@@ -1,18 +1,37 @@
+mod app_state;
+mod audio;
+mod bedroom;
+mod camera_tool;
+mod player;
+mod runtime_bridge;
+mod ui;
+mod world_render;
+
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
-use dream_core::build_http_client;
-use dream_core::logging::log_event;
-use dream_core::logging::LogLevel;
-use dream_core::logging::MaintenanceLogger;
-use dream_core::stamina::HumanStamina;
-use dream_core::Difficulty;
+use dream_core::auth::{load_player_config, save_player_config, AuthMethod};
+use dream_core::flaw::FlawEvidence;
+use dream_core::logging::{log_event, LogLevel, MaintenanceLogger};
 
-#[derive(Resource)]
-struct SkeletonState {
-    difficulty: Difficulty,
-    stamina: HumanStamina,
-    http_ready: bool,
-}
+use crate::app_state::{
+    GameSession, GameState, LogPanelState, LucidCameraState, ToastNotice, TouchControls,
+};
+use crate::audio::{setup_procedural_sfx, ProceduralSfx};
+use crate::bedroom::{enter_reality_bedroom, exit_reality_bedroom};
+use crate::camera_tool::{
+    apply_accepted_flaw, apply_rejected_flaw, attach_handheld_camera, update_lucid_camera,
+};
+use crate::player::{
+    read_mobile_touch_input, setup_player_and_camera, sync_cursor_lock, update_player_and_dream,
+    PlayerRig,
+};
+use crate::runtime_bridge::{AsyncEvent, RuntimeBridge};
+use crate::ui::{
+    handle_ui_buttons, handle_ui_keyboard_input, setup_log_overlay, spawn_awakening_ui,
+    spawn_bedroom_hud, spawn_judging_modal, spawn_playing_hud, spawn_settings_ui, spawn_title_ui,
+    update_dynamic_ui,
+};
+use crate::world_render::{animate_dream_world, setup_procedural_assets, sync_dream_chunks};
 
 #[cfg(target_os = "android")]
 #[bevy_main]
@@ -26,26 +45,40 @@ pub extern "C" fn main_rs() {
     run_app();
 }
 
-/// Entry point shared across Windows, macOS, Linux, Android, and iOS.
+/// Unified entry point across Windows, macOS, Linux, Android, and iOS.
 pub fn run_app() {
-    let min_level = MaintenanceLogger::global().min_level();
-    let http_ready = build_http_client().is_ok();
+    let config = load_player_config();
+    MaintenanceLogger::global().set_min_level(config.log_level);
+    let min_level = config.log_level;
+
     log_event(
         LogLevel::Info,
         "bootstrap",
         format!(
-            "starting Lucid Shutter (log_level={}, http_tls_ready={})",
-            min_level.label(),
-            http_ready
+            "booting Lucid Shutter (backend={}, diff={}, log_tier={})",
+            config.backend.label(),
+            config.difficulty.label(),
+            min_level.label()
         ),
     );
+
+    let show_touch_hud = cfg!(any(target_os = "android", target_os = "ios"));
+    let log_panel = LogPanelState {
+        visible: false,
+        filter_tier: min_level,
+    };
+
     App::new()
-        .insert_resource(ClearColor(Color::srgb(0.84, 0.87, 0.89)))
-        .insert_resource(SkeletonState {
-            difficulty: Difficulty::default(),
-            stamina: HumanStamina::new(),
-            http_ready,
+        .insert_resource(ClearColor(Color::srgb(0.84, 0.88, 0.90)))
+        .insert_resource(GameSession::new(config))
+        .insert_resource(RuntimeBridge::new())
+        .insert_resource(LucidCameraState::default())
+        .insert_resource(ToastNotice::default())
+        .insert_resource(TouchControls {
+            show_touch_hud,
+            ..default()
         })
+        .insert_resource(log_panel)
         .add_plugins(
             DefaultPlugins
                 .set(LogPlugin {
@@ -60,82 +93,164 @@ pub fn run_app() {
                     ..default()
                 }),
         )
-        .add_systems(Startup, setup_liminal_preview)
-        .add_systems(Update, gentle_camera_breath)
+        .init_state::<GameState>()
+        .enable_state_scoped_entities::<GameState>()
+        .add_systems(
+            Startup,
+            (
+                setup_procedural_assets,
+                setup_procedural_sfx,
+                setup_player_and_camera,
+                setup_log_overlay,
+            ),
+        )
+        .add_systems(OnEnter(GameState::Title), spawn_title_ui)
+        .add_systems(OnEnter(GameState::Settings), spawn_settings_ui)
+        .add_systems(OnEnter(GameState::Playing), spawn_playing_hud)
+        .add_systems(OnEnter(GameState::Judging), spawn_judging_modal)
+        .add_systems(OnEnter(GameState::Awakening), spawn_awakening_ui)
+        .add_systems(
+            OnEnter(GameState::Bedroom),
+            (enter_reality_bedroom, spawn_bedroom_hud),
+        )
+        .add_systems(OnExit(GameState::Bedroom), exit_reality_bedroom)
+        .add_systems(
+            Update,
+            (
+                attach_handheld_camera,
+                drain_runtime_bridge_events,
+                sync_dream_chunks,
+                animate_dream_world,
+                sync_cursor_lock,
+                read_mobile_touch_input,
+                update_player_and_dream,
+                update_lucid_camera,
+                handle_ui_keyboard_input,
+                handle_ui_buttons,
+                update_dynamic_ui,
+            ),
+        )
         .run();
 }
 
-fn setup_liminal_preview(
+/// Drain asynchronous Tokio AI & OAuth results into Bevy ECS without blocking frames.
+#[allow(clippy::too_many_arguments)]
+fn drain_runtime_bridge_events(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    state: Res<SkeletonState>,
+    mut next_state: ResMut<NextState<GameState>>,
+    mut session: ResMut<GameSession>,
+    mut cam_state: ResMut<LucidCameraState>,
+    mut toast: ResMut<ToastNotice>,
+    sfx: Res<ProceduralSfx>,
+    bridge: Res<RuntimeBridge>,
+    rig_q: Query<(&PlayerRig, &Transform)>,
 ) {
-    // Liminal poolroom-inspired preview room for Stage 1 five-platform smoke build.
-    commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(14.0, 14.0))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.76, 0.86, 0.88),
-            perceptual_roughness: 0.35,
-            ..default()
-        })),
-    ));
-
-    commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(1.4, 2.8, 1.4))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.92, 0.93, 0.90),
-            perceptual_roughness: 0.65,
-            ..default()
-        })),
-        Transform::from_xyz(0.0, 1.4, -4.0),
-    ));
-
-    commands.spawn((
-        PointLight {
-            intensity: 1_800_000.0,
-            shadows_enabled: true,
-            color: Color::srgb(0.95, 0.98, 1.0),
-            ..default()
-        },
-        Transform::from_xyz(2.5, 4.5, 2.0),
-    ));
-
-    commands.spawn((
-        Camera3d::default(),
-        Transform::from_xyz(0.0, 1.7, 4.2).looking_at(Vec3::new(0.0, 1.4, -4.0), Vec3::Y),
-        DistanceFog {
-            color: Color::srgba(0.84, 0.87, 0.89, 1.0),
-            falloff: FogFalloff::Exponential { density: 0.045 },
-            ..default()
-        },
-    ));
-
-    let status = if state.http_ready { "ready" } else { "offline" };
-    commands.spawn((
-        Text::new(format!(
-            "LUCID SHUTTER | {} | Stamina {:.0}% | TLS {}",
-            state.difficulty.label(),
-            state.stamina.current,
-            status
-        )),
-        TextFont {
-            font_size: 20.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.12, 0.16, 0.20)),
-        Node {
-            position_type: PositionType::Absolute,
-            top: Val::Px(16.0),
-            left: Val::Px(16.0),
-            ..default()
-        },
-    ));
-}
-
-fn gentle_camera_breath(time: Res<Time>, mut query: Query<&mut Transform, With<Camera3d>>) {
-    let offset = (time.elapsed_secs() * 1.4).sin() * 0.03;
-    for mut transform in &mut query {
-        transform.translation.y = 1.7 + offset;
+    for ev in bridge.poll_events() {
+        match ev {
+            AsyncEvent::ChunkReady { coord, blueprint } => {
+                session.director.complete_chunk_generation(coord, blueprint);
+            }
+            AsyncEvent::ChunkFailed { coord, reason } => {
+                session
+                    .director
+                    .fail_chunk_generation_with_fallback(coord, &reason);
+            }
+            AsyncEvent::JudgeVerdict { snapshot, verdict } => match verdict {
+                Ok(v) if v.valid => {
+                    let evidence = FlawEvidence {
+                        index: session.progress.flaw_count() + 1,
+                        dedup_key: snapshot.dedup_key(),
+                        category: v.category,
+                        title: v.title,
+                        dream_comment: v.dream_comment,
+                        captured_at_secs: session.progress.elapsed_secs,
+                        judged_by_ai: true,
+                    };
+                    apply_accepted_flaw(
+                        &mut commands,
+                        &mut next_state,
+                        &mut cam_state,
+                        &mut session,
+                        &mut toast,
+                        &sfx,
+                        evidence,
+                    );
+                }
+                Ok(v) => {
+                    let pen = session.config.difficulty.false_capture_assimilation();
+                    let pose = rig_q.get_single().ok().map(|(rig, tf)| {
+                        (
+                            [tf.translation.x, tf.translation.z],
+                            [-rig.yaw.sin(), -rig.yaw.cos()],
+                        )
+                    });
+                    apply_rejected_flaw(
+                        &mut commands,
+                        &mut next_state,
+                        &mut cam_state,
+                        &mut session,
+                        &mut toast,
+                        &sfx,
+                        pen,
+                        v.dream_comment,
+                        pose,
+                    );
+                }
+                Err(err) => {
+                    log_event(LogLevel::Warn, "ai", format!("AI judge failed: {err}"));
+                    cam_state.awaiting_ai_judge = false;
+                    // Graceful fallback: if the prop actually had a semantic anomaly, honor it.
+                    if snapshot.prop_anomaly.is_flaw() {
+                        let evidence = FlawEvidence {
+                            index: session.progress.flaw_count() + 1,
+                            dedup_key: snapshot.dedup_key(),
+                            category: snapshot.player_tag,
+                            title: "Dream Seam (Offline Fallback)".to_string(),
+                            dream_comment: snapshot
+                                .flaw_hint
+                                .unwrap_or_else(|| "Verified via local fallback.".to_string()),
+                            captured_at_secs: session.progress.elapsed_secs,
+                            judged_by_ai: false,
+                        };
+                        apply_accepted_flaw(
+                            &mut commands,
+                            &mut next_state,
+                            &mut cam_state,
+                            &mut session,
+                            &mut toast,
+                            &sfx,
+                            evidence,
+                        );
+                    } else {
+                        toast.show(
+                            format!("AI Judge unavailable ({err}). Photo discarded safely."),
+                            Color::srgb(0.96, 0.80, 0.40),
+                            4.0,
+                        );
+                        cam_state.pending_capture = None;
+                        next_state.set(GameState::Playing);
+                    }
+                }
+            },
+            AsyncEvent::OAuthStatus(msg) => {
+                session.oauth_status = msg;
+            }
+            AsyncEvent::OAuthDevicePrompt { url, user_code } => {
+                session.oauth_device_prompt = Some((url, user_code));
+            }
+            AsyncEvent::OAuthAuthorized {
+                access_token,
+                refresh_token,
+            } => {
+                session.config.oauth.access_token = access_token;
+                if let Some(rt) = refresh_token {
+                    session.config.oauth.refresh_token = rt;
+                }
+                session.config.auth_method = AuthMethod::OAuth;
+                session.oauth_device_prompt = None;
+                session.oauth_status = "OAuth login succeeded and saved locally!".to_string();
+                let _ = save_player_config(&session.config);
+            }
+        }
     }
 }
