@@ -13,6 +13,7 @@ use crate::world_render::{BackwardsClockHand, InspectableTarget};
 #[derive(Component)]
 pub struct BedroomEntity;
 
+#[allow(clippy::too_many_arguments)]
 pub fn enter_reality_bedroom(
     mut commands: Commands,
     mut clear_color: ResMut<ClearColor>,

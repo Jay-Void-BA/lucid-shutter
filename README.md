@@ -31,7 +31,7 @@
   - 开箱即用离线模式（含正常混淆道具与更隐蔽的异常分布，考验真正观察力）。
   - 也可在设置中接入您自己的 **OpenAI 兼容接口（含本地 Ollama / LM Studio）、OpenRouter、Google Gemini、Anthropic Claude**，同时支持 **API Key** 与 **OAuth 2.0（PKCE / Device Flow）**，所有凭据仅加密/本地保存于设备私有目录，仓库不含任何密钥。
 - **完整中文 / English 双语切换 + 多指触控自定义**
-  - 内置开源中文字体（霞鹜文楷轻便版，SIL OFL），全平台无乱码。
+  - 优先直接加载各平台原生系统无衬线字体（Windows 微软雅黑 / macOS & iOS 苹方 / Android & Linux 系统黑体），并内置开源 Noto Sans SC 黑体作为兜底，全平台清晰无乱码。
   - 移动端提供仿 Minecraft 基岩版清爽 HUD 与真 3+ 指多指触控：可在设置中自由切换 **摇杆（上推自动冲刺）** 或 **可滑动十字方向键（D-Pad）**、左右手互换、按键缩放与灵敏度，并支持系统软键盘 IME 与内置 `[KB]` 触控键盘兜底。
 - **分层运维日志（`F3` / `LOG`）**
   - 支持 `ERROR / WARN / INFO / DEBUG / TRACE` 五级切换，自动脱敏全部 API Key / Token。
@@ -98,4 +98,4 @@ lucid-shutter/
 ## 开源许可 / License
 
 - 代码采用 **MIT License** 开源。
-- 构建期嵌入的开源中文字体 **霞鹜文楷轻便版（LXGW WenKai Lite）** 遵循 **SIL Open Font License 1.1**。
+- 兜底系统无衬线中文字体 **Noto Sans SC** 遵循 **SIL Open Font License 1.1**。

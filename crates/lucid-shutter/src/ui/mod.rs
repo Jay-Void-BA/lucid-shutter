@@ -2289,7 +2289,6 @@ fn active_field_mut<'a>(
         ActiveTextField::OAuthClientSecret => &mut session.config.oauth.client_secret,
         ActiveTextField::OAuthAuthUrl => &mut session.config.oauth.auth_url,
         ActiveTextField::OAuthTokenUrl => &mut session.config.oauth.token_url,
-        ActiveTextField::OAuthScope => &mut session.config.oauth.scope,
         ActiveTextField::OAuthManualCode => &mut session.oauth_manual_code,
         ActiveTextField::JudgeReason => &mut cam_state.reason_input,
         ActiveTextField::TalkBackInput => &mut comms.draft,
@@ -3291,7 +3290,6 @@ fn field_display_value(
         }
         ActiveTextField::OAuthAuthUrl => session.config.oauth.auth_url.clone(),
         ActiveTextField::OAuthTokenUrl => session.config.oauth.token_url.clone(),
-        ActiveTextField::OAuthScope => session.config.oauth.scope.clone(),
         ActiveTextField::OAuthManualCode => session.oauth_manual_code.clone(),
         ActiveTextField::JudgeReason => cam_state.reason_input.clone(),
         ActiveTextField::TalkBackInput => comms.draft.clone(),

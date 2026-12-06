@@ -40,7 +40,6 @@ pub enum ActiveTextField {
     OAuthClientSecret,
     OAuthAuthUrl,
     OAuthTokenUrl,
-    OAuthScope,
     OAuthManualCode,
     JudgeReason,
     TalkBackInput,
@@ -70,7 +69,7 @@ pub enum TouchRole {
     Joystick { origin: Vec2 },
     DPad { dir: Vec2, sprint: bool },
     Look { last: Vec2 },
-    Action(TouchZoneKind),
+    Action,
 }
 
 /// Multi-touch mobile controller resource supporting simultaneous movement, camera look, and buttons.

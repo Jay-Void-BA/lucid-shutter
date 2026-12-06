@@ -89,7 +89,6 @@ pub struct WallCollider {
 #[derive(Resource)]
 pub struct ProceduralAssets {
     pub pool_tile_tex: Handle<Image>,
-    pub pool_water_tex: Handle<Image>,
     pub backrooms_wall_tex: Handle<Image>,
     pub backrooms_carpet_tex: Handle<Image>,
     pub backrooms_ceiling_tex: Handle<Image>,
@@ -97,7 +96,6 @@ pub struct ProceduralAssets {
     pub concrete_tex: Handle<Image>,
     pub hazard_tex: Handle<Image>,
     pub server_tex: Handle<Image>,
-    pub graffiti_tex: Handle<Image>,
     pub pool_water_mat: Handle<StandardMaterial>,
     pub baseboard_mat: Handle<StandardMaterial>,
     pub weaving_mat: Handle<StandardMaterial>,
@@ -227,7 +225,6 @@ pub fn setup_procedural_assets(
 
     commands.insert_resource(ProceduralAssets {
         pool_tile_tex,
-        pool_water_tex,
         backrooms_wall_tex,
         backrooms_carpet_tex,
         backrooms_ceiling_tex,
@@ -235,7 +232,6 @@ pub fn setup_procedural_assets(
         concrete_tex,
         hazard_tex,
         server_tex,
-        graffiti_tex,
         pool_water_mat,
         baseboard_mat,
         weaving_mat,

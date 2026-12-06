@@ -8,7 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CJK_FONT_URL: https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Regular.ttf
+  CJK_FONT_URL: https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf
 
 jobs:
   check-and-test:
@@ -29,15 +29,15 @@ jobs:
         id: cache-cjk-font
         uses: actions/cache@v4
         with:
-          path: crates/lucid-shutter/assets/fonts/cjk.ttf
-          key: cjk-font-lxgw-wenkai-lite-v1.530
+          path: crates/lucid-shutter/assets/fonts/cjk_sans.otf
+          key: cjk-font-noto-sans-sc-regular-v1
 
       - name: Download open-source CJK UI font (SIL OFL)
         if: steps.cache-cjk-font.outputs.cache-hit != 'true'
         run: |
           mkdir -p crates/lucid-shutter/assets/fonts
-          curl -fsSL "$CJK_FONT_URL" -o crates/lucid-shutter/assets/fonts/cjk.ttf
-          test "$(wc -c < crates/lucid-shutter/assets/fonts/cjk.ttf)" -gt 1000000
+          curl -fsSL "$CJK_FONT_URL" -o crates/lucid-shutter/assets/fonts/cjk_sans.otf
+          test "$(wc -c < crates/lucid-shutter/assets/fonts/cjk_sans.otf)" -gt 1000000
 
       - name: Install Linux Bevy system dependencies
         run: |
@@ -100,23 +100,23 @@ jobs:
         id: cache-cjk-font
         uses: actions/cache@v4
         with:
-          path: crates/lucid-shutter/assets/fonts/cjk.ttf
-          key: cjk-font-lxgw-wenkai-lite-v1.530
+          path: crates/lucid-shutter/assets/fonts/cjk_sans.otf
+          key: cjk-font-noto-sans-sc-regular-v1
 
       - name: Download open-source CJK UI font (Unix)
         if: steps.cache-cjk-font.outputs.cache-hit != 'true' && matrix.os != 'windows-latest'
         run: |
           mkdir -p crates/lucid-shutter/assets/fonts
-          curl -fsSL "$CJK_FONT_URL" -o crates/lucid-shutter/assets/fonts/cjk.ttf
-          test "$(wc -c < crates/lucid-shutter/assets/fonts/cjk.ttf)" -gt 1000000
+          curl -fsSL "$CJK_FONT_URL" -o crates/lucid-shutter/assets/fonts/cjk_sans.otf
+          test "$(wc -c < crates/lucid-shutter/assets/fonts/cjk_sans.otf)" -gt 1000000
 
       - name: Download open-source CJK UI font (Windows)
         if: steps.cache-cjk-font.outputs.cache-hit != 'true' && matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path crates/lucid-shutter/assets/fonts | Out-Null
-          Invoke-WebRequest -Uri $env:CJK_FONT_URL -OutFile crates/lucid-shutter/assets/fonts/cjk.ttf
-          if ((Get-Item crates/lucid-shutter/assets/fonts/cjk.ttf).Length -lt 1000000) {
+          Invoke-WebRequest -Uri $env:CJK_FONT_URL -OutFile crates/lucid-shutter/assets/fonts/cjk_sans.otf
+          if ((Get-Item crates/lucid-shutter/assets/fonts/cjk_sans.otf).Length -lt 1000000) {
             throw "Downloaded CJK font too small!"
           }
 
@@ -248,15 +248,15 @@ jobs:
         id: cache-cjk-font
         uses: actions/cache@v4
         with:
-          path: crates/lucid-shutter/assets/fonts/cjk.ttf
-          key: cjk-font-lxgw-wenkai-lite-v1.530
+          path: crates/lucid-shutter/assets/fonts/cjk_sans.otf
+          key: cjk-font-noto-sans-sc-regular-v1
 
       - name: Download open-source CJK UI font
         if: steps.cache-cjk-font.outputs.cache-hit != 'true'
         run: |
           mkdir -p crates/lucid-shutter/assets/fonts
-          curl -fsSL "$CJK_FONT_URL" -o crates/lucid-shutter/assets/fonts/cjk.ttf
-          test "$(wc -c < crates/lucid-shutter/assets/fonts/cjk.ttf)" -gt 1000000
+          curl -fsSL "$CJK_FONT_URL" -o crates/lucid-shutter/assets/fonts/cjk_sans.otf
+          test "$(wc -c < crates/lucid-shutter/assets/fonts/cjk_sans.otf)" -gt 1000000
 
       - name: Generate Android mipmap launcher icons
         run: |
@@ -362,15 +362,15 @@ jobs:
         id: cache-cjk-font
         uses: actions/cache@v4
         with:
-          path: crates/lucid-shutter/assets/fonts/cjk.ttf
-          key: cjk-font-lxgw-wenkai-lite-v1.530
+          path: crates/lucid-shutter/assets/fonts/cjk_sans.otf
+          key: cjk-font-noto-sans-sc-regular-v1
 
       - name: Download open-source CJK UI font
         if: steps.cache-cjk-font.outputs.cache-hit != 'true'
         run: |
           mkdir -p crates/lucid-shutter/assets/fonts
-          curl -fsSL "$CJK_FONT_URL" -o crates/lucid-shutter/assets/fonts/cjk.ttf
-          test "$(wc -c < crates/lucid-shutter/assets/fonts/cjk.ttf)" -gt 1000000
+          curl -fsSL "$CJK_FONT_URL" -o crates/lucid-shutter/assets/fonts/cjk_sans.otf
+          test "$(wc -c < crates/lucid-shutter/assets/fonts/cjk_sans.otf)" -gt 1000000
 
       - name: Prepare iOS AppIcon asset catalog
         run: |

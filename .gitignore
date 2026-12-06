@@ -29,7 +29,7 @@ lucid-shutter-config.json
 # Packaging outputs & CI-generated assets
 /dist/
 /assets/icon.ico
-/crates/lucid-shutter/assets/fonts/cjk.ttf
+/crates/lucid-shutter/assets/fonts/cjk_sans.otf
 /mobile/android/app/src/main/res/mipmap-*/
 /mobile/ios/Assets.xcassets/AppIcon.appiconset/*.png
 

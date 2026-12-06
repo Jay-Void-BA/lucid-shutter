@@ -250,7 +250,7 @@ pub fn read_mobile_touch_input(
                             }
                             _ => {}
                         }
-                        touch.active_fingers.insert(ev.id, TouchRole::Action(zone));
+                        touch.active_fingers.insert(ev.id, TouchRole::Action);
                     }
                 } else {
                     // Open-area touch: if in Joystick mode on the movement half and no move finger
@@ -304,7 +304,7 @@ pub fn read_mobile_touch_input(
                             touch.look_delta += ev.position - prev;
                             *last = ev.position;
                         }
-                        TouchRole::Action(_) => {}
+                        TouchRole::Action => {}
                     }
                 }
             }
