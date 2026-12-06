@@ -253,7 +253,9 @@ mod tests {
 
         assert!(is_android_cjk_sans_filename("NotoSansSC-Regular.otf"));
         assert!(is_android_cjk_sans_filename("MiSans-Regular.ttf"));
-        assert!(is_android_cjk_sans_filename("HarmonyOS_Sans_SC_Regular.ttf"));
+        assert!(is_android_cjk_sans_filename(
+            "HarmonyOS_Sans_SC_Regular.ttf"
+        ));
         assert!(is_android_cjk_sans_filename("OPPOSans-Regular.ttf"));
         assert!(is_android_cjk_sans_filename("vivoSansSC-Regular.ttf"));
         assert!(is_android_cjk_sans_filename("DroidSansFallback.ttf"));

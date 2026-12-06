@@ -712,7 +712,12 @@ pub fn setup_persistent_overlays(
             GlobalZIndex(95),
         ))
         .with_children(|kb| {
-            let rows = ["1234567890-_", "qwertyuiop:/", "asdfghjkl.@?", "zxcvbnm=&%;"];
+            let rows = [
+                "1234567890-_",
+                "qwertyuiop:/",
+                "asdfghjkl.@?",
+                "zxcvbnm=&%;",
+            ];
             for row_chars in rows {
                 kb.spawn(Node {
                     flex_direction: FlexDirection::Row,
@@ -3887,9 +3892,8 @@ pub fn update_modal_overlays(
         );
     }
     if let Ok(mut tb) = modals.p4().get_single_mut() {
-        let show_toast = toast.timer > 0.0
-            && !toast.text.is_empty()
-            && !cam_state.waiting_for_clean_screenshot;
+        let show_toast =
+            toast.timer > 0.0 && !toast.text.is_empty() && !cam_state.waiting_for_clean_screenshot;
         set_display_if_changed(
             &mut tb,
             if show_toast {

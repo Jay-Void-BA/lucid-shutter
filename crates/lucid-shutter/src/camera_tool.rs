@@ -649,9 +649,7 @@ pub fn raycast_inspectable(
         let inv = gtf.affine().inverse();
         let local_origin = inv.transform_point3(origin);
         let local_dir = inv.transform_vector3(dir);
-        if !local_origin.is_finite()
-            || !local_dir.is_finite()
-            || local_dir.length_squared() < 1e-10
+        if !local_origin.is_finite() || !local_dir.is_finite() || local_dir.length_squared() < 1e-10
         {
             continue;
         }
