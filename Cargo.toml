@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dream-core",
+    "crates/lucid-shutter",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Jay-Void-BA/lucid-shutter"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

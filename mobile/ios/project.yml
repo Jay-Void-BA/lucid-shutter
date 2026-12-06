@@ -1,0 +1,50 @@
+name: LucidShutter
+options:
+  bundleIdPrefix: com.lucidshutter
+  deploymentTarget:
+    iOS: "16.0"
+
+targets:
+  LucidShutter:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_NAME: LucidShutter
+        PRODUCT_BUNDLE_IDENTIFIER: com.lucidshutter.game
+        INFOPLIST_FILE: Info.plist
+        ARCHS: arm64
+        SUPPORTED_PLATFORMS: iphoneos
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_BITCODE: "NO"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../../target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+          - "-llucid_shutter"
+          - "-liconv"
+          - "-lz"
+          - "-lc++"
+    dependencies:
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: CoreFoundation.framework
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreVideo.framework
+      - sdk: IOSurface.framework
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreMotion.framework
+      - sdk: GameController.framework
+      - sdk: CoreHaptics.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework

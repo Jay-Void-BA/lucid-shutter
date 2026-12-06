@@ -1,0 +1,23 @@
+[package]
+name = "lucid-shutter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "lucid_shutter"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "lucid-shutter"
+path = "src/main.rs"
+
+[dependencies]
+bevy = "0.15"
+crossbeam-channel = "0.5"
+dream-core = { path = "../dream-core" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+bevy = { version = "0.15", features = ["android-game-activity", "android_shared_stdcxx"] }

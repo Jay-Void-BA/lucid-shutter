@@ -1,0 +1,37 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Local secrets & user credentials (NEVER commit to Public repo)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.keystore
+*.jks
+credentials.json
+oauth_secrets.json
+lucid-shutter-config.json
+
+# Mobile generated outputs
+/mobile/android/.gradle/
+/mobile/android/build/
+/mobile/android/app/build/
+/mobile/android/app/src/main/jniLibs/
+/mobile/android/local.properties
+/mobile/ios/*.xcodeproj/
+/mobile/ios/build/
+/mobile/ios/Payload/
+
+# Packaging outputs
+/dist/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
