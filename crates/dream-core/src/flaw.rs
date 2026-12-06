@@ -13,10 +13,10 @@ use crate::{Difficulty, TARGET_FLAWS};
 pub enum FlawCategory {
     #[default]
     WeavingGlitch,
-    #[serde(other)]
-    PhysicalAnomaly,
     NonEuclideanMutation,
     SemanticViolation,
+    #[serde(other)]
+    PhysicalAnomaly,
 }
 
 impl FlawCategory {

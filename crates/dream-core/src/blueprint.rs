@@ -43,10 +43,6 @@ impl ChunkCoord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RoomTheme {
-    /// Level 37 Poolrooms: glossy white/aqua ceramic tiles, shallow glowing caustic water, arches.
-    #[default]
-    #[serde(other)]
-    Poolroom,
     /// Level 0 Backrooms: damp mono-yellow patterned wallpaper, acoustic drop ceiling, stained carpet.
     FluorescentHall,
     /// Concrete liminal stairwell with cold industrial railing feel.
@@ -61,6 +57,10 @@ pub enum RoomTheme {
     BackstageMaintenance,
     /// Act 4+ deep facility server core: dark conduits, red emergency lights, exposed architecture.
     ServerCore,
+    /// Level 37 Poolrooms: glossy white/aqua ceramic tiles, shallow glowing caustic water, arches.
+    #[default]
+    #[serde(other)]
+    Poolroom,
 }
 
 impl RoomTheme {
@@ -108,15 +108,15 @@ impl RoomTheme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NonEuclideanEffect {
-    #[default]
-    #[serde(other)]
-    None,
     /// Walking across the room threshold seamlessly loops you backward along the hallway.
     LoopCorridor,
     /// Room ceiling/walls subtly breathe and stretch while you move through it.
     BreathingStretch,
     /// Room interior geometry and camera horizon subtly tilt off true gravity (Escher unease).
     EscherTilt,
+    #[default]
+    #[serde(other)]
+    None,
 }
 
 /// Walkable doorway openings along the four cardinal edges of a chunk.
@@ -151,9 +151,6 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PropKind {
-    #[default]
-    #[serde(other)]
-    Pillar,
     Chair,
     Desk,
     PoolLadder,
@@ -170,6 +167,9 @@ pub enum PropKind {
     Graffiti,
     /// Industrial server rack in backstage/core rooms.
     ServerRack,
+    #[default]
+    #[serde(other)]
+    Pillar,
 }
 
 impl PropKind {
@@ -197,9 +197,6 @@ impl PropKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AnomalyKind {
-    #[default]
-    #[serde(other)]
-    None,
     FloatingGravity,
     CeilingStaircase,
     BackwardsClock,
@@ -216,6 +213,9 @@ pub enum AnomalyKind {
     EscherTilt,
     /// Room or object breathing / impossible internal stretch.
     ImpossibleScale,
+    #[default]
+    #[serde(other)]
+    None,
 }
 
 impl AnomalyKind {
