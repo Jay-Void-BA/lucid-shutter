@@ -1,0 +1,379 @@
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use rand::RngCore;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use crate::auth::{OAuthConfig, OAuthPreset};
+use crate::logging::{log_event, redact_secret, LogLevel};
+
+/// Generated RFC 7636 PKCE session secrets held only in RAM during authorization.
+#[derive(Debug, Clone)]
+pub struct PkceSession {
+    pub code_verifier: String,
+    pub code_challenge: String,
+    pub state: String,
+    pub redirect_uri: String,
+    pub authorize_url: String,
+}
+
+/// Token response returned from OAuth 2.0 authorization code or OpenRouter PKCE exchange.
+#[derive(Debug, Clone)]
+pub struct OAuthTokenResult {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+}
+
+/// Create a cryptographically random RFC 7636 PKCE verifier (base64url, 64 chars).
+pub fn generate_code_verifier() -> String {
+    let mut bytes = [0u8; 48];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Derive the `S256` PKCE code challenge from `code_verifier`.
+pub fn code_challenge_s256(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Generate a random CSRF state nonce.
+pub fn generate_state() -> String {
+    let mut bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Minimal RFC 3986 percent-encoder for query parameters.
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Minimal percent-decoder for OAuth callback query values.
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Prepare a full PKCE authorization URL from the player's `OAuthConfig`.
+pub fn build_pkce_session(cfg: &OAuthConfig) -> Result<PkceSession, String> {
+    let verifier = generate_code_verifier();
+    let challenge = code_challenge_s256(&verifier);
+    let state = generate_state();
+    let port = if cfg.redirect_port == 0 {
+        14555
+    } else {
+        cfg.redirect_port
+    };
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+
+    let authorize_url = match cfg.preset {
+        OAuthPreset::OpenRouterPkce => {
+            // OpenRouter PKCE uses `callback_url` + `code_challenge` + `code_challenge_method=S256`.
+            format!(
+                "{}?callback_url={}&code_challenge={}&code_challenge_method=S256",
+                cfg.auth_url.trim(),
+                percent_encode(&redirect_uri),
+                percent_encode(&challenge),
+            )
+        }
+        _ => {
+            if cfg.client_id.trim().is_empty() {
+                return Err(
+                    "Please enter your own OAuth Client ID before starting PKCE login.".to_string(),
+                );
+            }
+            let mut url = format!(
+                "{}?response_type=code&client_id={}&redirect_uri={}&code_challenge={}\
+                 &code_challenge_method=S256&state={}",
+                cfg.auth_url.trim(),
+                percent_encode(cfg.client_id.trim()),
+                percent_encode(&redirect_uri),
+                percent_encode(&challenge),
+                percent_encode(&state),
+            );
+            if !cfg.scope.trim().is_empty() {
+                url.push_str("&scope=");
+                url.push_str(&percent_encode(cfg.scope.trim()));
+            }
+            url
+        }
+    };
+
+    Ok(PkceSession {
+        code_verifier: verifier,
+        code_challenge: challenge,
+        state,
+        redirect_uri,
+        authorize_url,
+    })
+}
+
+/// Extract `code` (and validate `state` when required) from either a full callback URL,
+/// HTTP request target (`/callback?code=...`), or raw pasted authorization code.
+pub fn parse_callback_code(raw: &str, expected_state: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty callback input".to_string());
+    }
+    if !trimmed.contains('?') && !trimmed.contains('=') {
+        return Ok(trimmed.to_string());
+    }
+    let query = trimmed
+        .split_once('?')
+        .map(|(_, q)| q)
+        .unwrap_or(trimmed)
+        .split('#')
+        .next()
+        .unwrap_or("");
+
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "code" => code = Some(percent_decode(v)),
+                "state" => state = Some(percent_decode(v)),
+                "error" => error = Some(percent_decode(v)),
+                _ => {}
+            }
+        }
+    }
+    if let Some(err) = error {
+        return Err(format!("OAuth provider returned error: {err}"));
+    }
+    if let Some(expected) = expected_state {
+        if let Some(actual) = state {
+            if actual != expected {
+                return Err("OAuth CSRF state mismatch".to_string());
+            }
+        }
+    }
+    code.filter(|c| !c.is_empty())
+        .ok_or_else(|| "no authorization code found in callback".to_string())
+}
+
+/// Open the authorization URL in the default desktop browser (returns false on mobile).
+pub fn open_browser_url(url: &str) -> bool {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        webbrowser::open(url).is_ok()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+/// Listen briefly on `127.0.0.1:<port>` for the OAuth redirect callback and return the code.
+pub async fn await_loopback_code(
+    port: u16,
+    expected_state: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let addr = format!("127.0.0.1:{port}");
+    let listener = TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("failed to bind loopback {addr}: {e}"))?;
+
+    log_event(
+        LogLevel::Info,
+        "oauth",
+        format!("awaiting OAuth PKCE loopback on {addr}"),
+    );
+
+    let accept_res = tokio::time::timeout(timeout, listener.accept())
+        .await
+        .map_err(|_| "timed out waiting for browser OAuth callback".to_string())?;
+    let (mut stream, _) = accept_res.map_err(|e| format!("loopback accept failed: {e}"))?;
+
+    let mut buf = [0u8; 4096];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .map_err(|e| format!("loopback read failed: {e}"))?;
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let request_target = req
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("");
+
+    let result = parse_callback_code(request_target, expected_state);
+    let body = if result.is_ok() {
+        "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
+         <h2>Lucid Shutter Authorization Complete</h2>\
+         <p>You can close this tab and return to the dream.</p></body></html>"
+    } else {
+        "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
+         <h2>Authorization Failed</h2><p>Please check the game log panel.</p></body></html>"
+    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+
+    result
+}
+
+#[derive(Deserialize)]
+struct OpenRouterKeyResp {
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct StandardTokenResp {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+/// Exchange an authorization code + PKCE verifier for an access token (or OpenRouter API key).
+pub async fn exchange_code_for_token(
+    client: &reqwest::Client,
+    cfg: &OAuthConfig,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<OAuthTokenResult, String> {
+    if cfg.preset == OAuthPreset::OpenRouterPkce {
+        let payload = serde_json::json!({
+            "code": code,
+            "code_verifier": verifier,
+            "code_challenge_method": "S256"
+        });
+        let resp = client
+            .post(cfg.token_url.trim())
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("OpenRouter PKCE exchange request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("OpenRouter PKCE HTTP {status}: {text}"));
+        }
+        let parsed: OpenRouterKeyResp = resp
+            .json()
+            .await
+            .map_err(|e| format!("failed to decode OpenRouter key response: {e}"))?;
+        log_event(
+            LogLevel::Info,
+            "oauth",
+            format!("OpenRouter PKCE succeeded (token={})", redact_secret(&parsed.key)),
+        );
+        return Ok(OAuthTokenResult {
+            access_token: parsed.key,
+            refresh_token: None,
+        });
+    }
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("client_id", cfg.client_id.trim()),
+        ("code_verifier", verifier),
+    ];
+    if !cfg.client_secret.trim().is_empty() {
+        form.push(("client_secret", cfg.client_secret.trim()));
+    }
+
+    let resp = client
+        .post(cfg.token_url.trim())
+        .header("Accept", "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| format!("OAuth token exchange request failed: {e}"))?;
+
+    let status = resp.status();
+    let parsed: StandardTokenResp = resp
+        .json()
+        .await
+        .map_err(|e| format!("OAuth token JSON decode failed (HTTP {status}): {e}"))?;
+
+    if let Some(err) = parsed.error {
+        let desc = parsed.error_description.unwrap_or_default();
+        return Err(format!("OAuth error {err}: {desc}"));
+    }
+
+    let access_token = parsed
+        .access_token
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("OAuth token response missing access_token (HTTP {status})"))?;
+
+    log_event(
+        LogLevel::Info,
+        "oauth",
+        format!("OAuth PKCE token acquired (token={})", redact_secret(&access_token)),
+    );
+    Ok(OAuthTokenResult {
+        access_token,
+        refresh_token: parsed.refresh_token,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_challenge_matches_rfc7636_vector() {
+        // RFC 7636 Appendix B test vector.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(code_challenge_s256(verifier), expected);
+    }
+
+    #[test]
+    fn parses_callback_code_and_rejects_state_mismatch() {
+        let ok = parse_callback_code("/callback?code=abc%20123&state=xyz", Some("xyz"));
+        assert_eq!(ok.unwrap(), "abc 123");
+
+        let bad = parse_callback_code("/callback?code=abc&state=wrong", Some("xyz"));
+        assert!(bad.is_err());
+
+        let direct = parse_callback_code("manual_code_token", None);
+        assert_eq!(direct.unwrap(), "manual_code_token");
+    }
+}
