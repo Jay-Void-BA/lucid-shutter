@@ -20,7 +20,7 @@ jobs:
 
       - name: Secret leak guard
         run: |
-          if grep -rnE '(sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIzaSy[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)' crates mobile; then
+          if grep -rnE '(sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIzaSy[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)' crates mobile .github README.md; then
             echo "ERROR: Potential hardcoded secret detected!"
             exit 1
           fi
@@ -191,9 +191,9 @@ jobs:
               <key>CFBundleIdentifier</key>
               <string>com.lucidshutter.game</string>
               <key>CFBundleVersion</key>
-              <string>0.2.0</string>
+              <string>0.2.1</string>
               <key>CFBundleShortVersionString</key>
-              <string>0.2.0</string>
+              <string>0.2.1</string>
               <key>CFBundleExecutable</key>
               <string>lucid-shutter</string>
               <key>CFBundleIconFile</key>
@@ -326,6 +326,7 @@ jobs:
           echo "Using Android NDK: $NDK_DIR"
           export ANDROID_NDK_HOME="$NDK_DIR"
           export ANDROID_NDK_ROOT="$NDK_DIR"
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
           mkdir -p mobile/android/app/src/main/jniLibs/arm64-v8a
           cargo ndk -t arm64-v8a --platform 26 -o mobile/android/app/src/main/jniLibs \
             build --package lucid-shutter --lib --release

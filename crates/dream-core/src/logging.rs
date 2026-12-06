@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,16 +93,32 @@ struct LoggerInner {
     capacity: usize,
     entries: VecDeque<LogEntry>,
     file_path: Option<PathBuf>,
+    dir_created: bool,
     max_file_bytes: u64,
+    revision: u64,
 }
 
-/// Thread-safe tiered maintenance logger with bounded ring buffer and size-based log rotation.
+/// Thread-safe tiered maintenance logger with bounded ring buffer, secret sanitization,
+/// revision tracking (for dirty-checked UI), and lock-free disk flushing.
 #[derive(Clone)]
 pub struct MaintenanceLogger {
     inner: Arc<Mutex<LoggerInner>>,
 }
 
 static GLOBAL_LOGGER: OnceLock<MaintenanceLogger> = OnceLock::new();
+static APP_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Configure platform-native persistent log directory (Android `internal_data_path`,
+/// iOS `$HOME/Library/Caches/LucidShutter/logs`) before first log write.
+pub fn set_app_log_dir(dir: PathBuf) {
+    let _ = APP_LOG_DIR.set(dir.clone());
+    if let Some(logger) = GLOBAL_LOGGER.get() {
+        if let Ok(mut guard) = logger.inner.lock() {
+            guard.file_path = Some(dir.join("maintenance.log"));
+            guard.dir_created = false;
+        }
+    }
+}
 
 impl MaintenanceLogger {
     pub fn new(min_level: LogLevel, capacity: usize, file_path: Option<PathBuf>) -> Self {
@@ -112,7 +128,9 @@ impl MaintenanceLogger {
                 capacity: capacity.max(16),
                 entries: VecDeque::with_capacity(capacity.max(16)),
                 file_path,
+                dir_created: false,
                 max_file_bytes: 2 * 1024 * 1024,
+                revision: 0,
             })),
         }
     }
@@ -136,7 +154,12 @@ impl MaintenanceLogger {
     pub fn set_min_level(&self, level: LogLevel) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.min_level = level;
+            guard.revision = guard.revision.wrapping_add(1);
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.inner.lock().map(|guard| guard.revision).unwrap_or(0)
     }
 
     pub fn log_file_path(&self) -> Option<PathBuf> {
@@ -146,8 +169,8 @@ impl MaintenanceLogger {
             .and_then(|guard| guard.file_path.clone())
     }
 
-    /// Emit a tiered maintenance log event to both `tracing`, the in-memory ring buffer,
-    /// and the optional rotating maintenance log file.
+    /// Emit a tiered maintenance log event to `tracing`, the in-memory ring buffer,
+    /// and the rotating log file (flushed outside the mutex lock to avoid blocking UI).
     pub fn record(
         &self,
         level: LogLevel,
@@ -155,7 +178,7 @@ impl MaintenanceLogger {
         message: impl Into<String>,
     ) {
         let subsystem = subsystem.into();
-        let message = message.into();
+        let message = sanitize_log_message(&message.into());
 
         match level {
             LogLevel::Error => tracing::error!(subsystem = %subsystem, "{message}"),
@@ -165,33 +188,46 @@ impl MaintenanceLogger {
             LogLevel::Trace => tracing::trace!(subsystem = %subsystem, "{message}"),
         }
 
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
+        let disk_job = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if level > guard.min_level {
+                return;
+            }
+
+            let timestamp_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let entry = LogEntry {
+                timestamp_secs,
+                level,
+                subsystem,
+                message,
+            };
+            let formatted = entry.format_line();
+
+            if guard.entries.len() >= guard.capacity {
+                guard.entries.pop_front();
+            }
+            guard.entries.push_back(entry);
+            guard.revision = guard.revision.wrapping_add(1);
+
+            let needs_mkdir = !guard.dir_created;
+            if guard.file_path.is_some() {
+                guard.dir_created = true;
+            }
+            guard
+                .file_path
+                .clone()
+                .map(|path| (path, formatted, guard.max_file_bytes, needs_mkdir))
         };
-        if level > guard.min_level {
-            return;
-        }
 
-        let timestamp_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let entry = LogEntry {
-            timestamp_secs,
-            level,
-            subsystem,
-            message,
-        };
-        let formatted = entry.format_line();
-
-        if guard.entries.len() >= guard.capacity {
-            guard.entries.pop_front();
-        }
-        guard.entries.push_back(entry);
-
-        if let Some(path) = guard.file_path.clone() {
-            let _ = append_with_rotation(&path, &formatted, guard.max_file_bytes);
+        // Perform file I/O strictly AFTER dropping the mutex lock.
+        if let Some((path, formatted, max_bytes, needs_mkdir)) = disk_job {
+            let _ = append_with_rotation(&path, &formatted, max_bytes, needs_mkdir);
         }
     }
 
@@ -213,6 +249,7 @@ impl MaintenanceLogger {
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.entries.clear();
+            guard.revision = guard.revision.wrapping_add(1);
         }
     }
 }
@@ -232,14 +269,64 @@ pub fn redact_secret(secret: &str) -> String {
     format!("{prefix}****{suffix}")
 }
 
+/// Defense-in-depth log sanitizer that strips accidental API keys, `key=` query secrets,
+/// and `Bearer` tokens even if emitted by upstream HTTP libraries.
+pub fn sanitize_log_message(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for marker in [
+        "key=",
+        "api_key=",
+        "access_token=",
+        "Bearer ",
+        "sk-proj-",
+        "sk-ant-",
+        "sk-or-",
+        "sk-",
+        "AIzaSy",
+        "ghp_",
+        "gho_",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(marker) {
+            let start = search_from + rel;
+            let val_start = start + marker.len();
+            let val_end = out[val_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | ']' | '}' | ',')
+                })
+                .map(|i| val_start + i)
+                .unwrap_or(out.len());
+            if val_end > val_start + 4 {
+                let replacement = if marker.ends_with('=') || marker.ends_with(' ') {
+                    format!("{marker}[REDACTED]")
+                } else {
+                    "[REDACTED_KEY]".to_string()
+                };
+                out.replace_range(start..val_end, &replacement);
+                search_from = start + replacement.len();
+            } else {
+                search_from = val_end;
+            }
+        }
+    }
+    out
+}
+
 /// Convenience helper for logging to the global maintenance logger.
 pub fn log_event(level: LogLevel, subsystem: &str, message: impl Into<String>) {
     MaintenanceLogger::global().record(level, subsystem, message);
 }
 
-fn append_with_rotation(path: &PathBuf, line: &str, max_bytes: u64) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn append_with_rotation(
+    path: &Path,
+    line: &str,
+    max_bytes: u64,
+    needs_mkdir: bool,
+) -> std::io::Result<()> {
+    if needs_mkdir {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
     }
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() >= max_bytes {
@@ -253,14 +340,28 @@ fn append_with_rotation(path: &PathBuf, line: &str, max_bytes: u64) -> std::io::
 }
 
 fn default_log_file_path() -> Option<PathBuf> {
+    if let Some(dir) = APP_LOG_DIR.get() {
+        return Some(dir.join("maintenance.log"));
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         directories::ProjectDirs::from("com", "LucidShutter", "LucidShutter")
             .map(|dirs| dirs.data_local_dir().join("logs").join("maintenance.log"))
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     {
-        Some(std::env::temp_dir().join("lucid-shutter-maintenance.log"))
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Caches")
+                .join("LucidShutter")
+                .join("logs")
+                .join("maintenance.log")
+        })
+    }
+    #[cfg(target_os = "android")]
+    {
+        None
     }
 }
 
@@ -280,6 +381,7 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].level, LogLevel::Error);
         assert_eq!(all[1].level, LogLevel::Warn);
+        assert_eq!(logger.revision(), 2);
 
         let errors_only = logger.snapshot(LogLevel::Error, 10);
         assert_eq!(errors_only.len(), 1);
@@ -298,9 +400,19 @@ mod tests {
     }
 
     #[test]
-    fn redacts_secrets_safely() {
+    fn redacts_secrets_and_sanitizes_log_messages() {
         assert_eq!(redact_secret(""), "[empty]");
         assert_eq!(redact_secret("short"), "[REDACTED]");
         assert_eq!(redact_secret("demo-token-1234567890"), "dem****7890");
+
+        let fake_key = concat!("AIza", "SyTestValue123456");
+        let leaked = format!("HTTP error for https://host/v1?key={fake_key}&alt=json");
+        let clean = sanitize_log_message(&leaked);
+        assert!(!clean.contains(fake_key));
+        assert!(clean.contains("key=[REDACTED]"));
+
+        let bearer = sanitize_log_message("Header Bearer eyJhbGciOiJIUzI1NiJ9.payload");
+        assert!(!bearer.contains("eyJhbGci"));
+        assert!(bearer.contains("Bearer [REDACTED]"));
     }
 }

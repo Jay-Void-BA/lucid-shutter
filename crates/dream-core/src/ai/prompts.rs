@@ -35,14 +35,14 @@ backstage_maintenance|server_core\",\
 \"doors\":{{\"north\":true,\"south\":true,\"east\":true,\"west\":true}},\
 \"light_rgb\":[0.92,0.96,1.0],\"fog_density\":0.048,\
 \"ambient_note\":\"one short eerie clinical sentence\",\
-\"non_euclidean\":\"none|loop_corridor|breathing_stretch\",\
+\"non_euclidean\":\"none|loop_corridor|breathing_stretch|escher_tilt\",\
 \"props\":[{{\"id\":\"p1\",\"kind\":\"pillar|chair|desk|pool_ladder|staircase|wall_clock|\
 plaque|door_frame|ceiling_light|plant_pot|exit_sign|terminal|graffiti|server_rack\",\
 \"pos\":[x,y,z],\"rot_y\":0.0,\"scale\":1.0,\"text\":null,\
 \"anomaly\":\"none|floating_gravity|ceiling_staircase|backwards_clock|inverted_shadow|\
 upside_down_prop|semantic_plaque|weeping_shift|spatial_loop|escher_tilt\",\"flaw_hint\":null}}]}}\n\
-Rules: x,z in [-4.5,4.5], y in [0,3.5]. Include 3-6 props, at most 1 subtle hidden anomaly \
-(leave ~50% of rooms normal decoys for higher search tension). Keep under 280 tokens.",
+Rules: x,z in [-4.5,4.5] (wall signs/clocks may reach +-5.72), y in [0,3.5]. Include 3-6 props, at most 1 subtle hidden anomaly \
+(leave ~50% of rooms normal decoys for higher search tension). Keep under 450 tokens.",
         lang.ai_instruction()
     )
 }

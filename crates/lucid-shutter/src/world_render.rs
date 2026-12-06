@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::math::Affine2;
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -13,12 +15,24 @@ use dream_core::CHUNK_SIZE;
 
 use crate::app_state::{GameSession, GameState};
 
+const WALL_HEIGHT: f32 = 3.85;
+const WALL_THICK: f32 = 0.24;
+const DOOR_WIDTH: f32 = 3.4;
+const CHUNK_CULL_RADIUS: i32 = 3;
+const CHUNK_LIGHT_RADIUS: i32 = 1;
+
 /// Marker for all dynamically spawned 3D dream-world entities.
 #[derive(Component)]
 pub struct DreamWorldEntity;
 
 #[derive(Component)]
 pub struct ChunkRoot {
+    pub coord: ChunkCoord,
+}
+
+/// Marker on per-chunk PointLights so only nearby chunks (<= 9 lights) stay active at once.
+#[derive(Component)]
+pub struct ChunkLight {
     pub coord: ChunkCoord,
 }
 
@@ -40,9 +54,10 @@ pub struct PoolWaterSurface {
     pub phase: f32,
 }
 
-/// Non-Euclidean breathing room geometry that subtly stretches/contracts.
+/// Interior-only breathing animation (ceiling/partition/pillars) keeping outer chunk shells 100% watertight!
 #[derive(Component)]
-pub struct BreathingRoom {
+pub struct BreathingInterior {
+    pub base_y: f32,
     pub phase: f32,
 }
 
@@ -53,7 +68,7 @@ pub struct WeepingProp {
     pub scale_warp: bool,
 }
 
-/// Analytic 3D bounding box for pinpoint Lucid Camera raycasting across all platforms.
+/// Analytic local-space OBB bounding box for rotation- and scale-accurate Lucid Camera raycasting.
 #[derive(Component, Clone)]
 pub struct InspectableTarget {
     pub chunk: ChunkCoord,
@@ -62,6 +77,7 @@ pub struct InspectableTarget {
     pub anomaly: AnomalyKind,
     pub sign_text: Option<String>,
     pub flaw_hint: Option<String>,
+    pub center_offset: Vec3,
     pub half_extents: Vec3,
     pub is_bedroom_sixth_flaw: bool,
 }
@@ -84,24 +100,82 @@ pub struct WallCollider {
     pub max: Vec2,
 }
 
-/// Rich 256x256 procedural PBR textures & materials for Backrooms Level 0, Poolrooms Level 37,
-/// Backstage Maintenance corridors, and SOMNA-LABS Server Core (zero binary texture files).
+struct ThemeMaterials {
+    floor: Handle<StandardMaterial>,
+    wall: Handle<StandardMaterial>,
+    ceiling: Handle<StandardMaterial>,
+}
+
+struct SharedMeshes {
+    floor_plane: Handle<Mesh>,
+    ceiling_slab: Handle<Mesh>,
+    pool_water_plane: Handle<Mesh>,
+    coping_ns: Handle<Mesh>,
+    coping_ew: Handle<Mesh>,
+    partition_wall: Handle<Mesh>,
+    partition_skirt: Handle<Mesh>,
+    troffer_box: Handle<Mesh>,
+    conduit_pipe: Handle<Mesh>,
+    wall_solid_ns: Handle<Mesh>,
+    wall_solid_ew: Handle<Mesh>,
+    wall_seg_ns: Handle<Mesh>,
+    wall_seg_ew: Handle<Mesh>,
+    wall_lintel_ns: Handle<Mesh>,
+    wall_lintel_ew: Handle<Mesh>,
+    corbel_ns: Handle<Mesh>,
+    corbel_ew: Handle<Mesh>,
+    skirt_solid_ns: Handle<Mesh>,
+    skirt_solid_ew: Handle<Mesh>,
+    skirt_seg_ns: Handle<Mesh>,
+    skirt_seg_ew: Handle<Mesh>,
+    void_pylon: Handle<Mesh>,
+    void_bar: Handle<Mesh>,
+    weaving_trim: Handle<Mesh>,
+    pillar: Handle<Mesh>,
+    inverted_shadow: Handle<Mesh>,
+    chair_seat: Handle<Mesh>,
+    chair_back: Handle<Mesh>,
+    chair_leg: Handle<Mesh>,
+    desk_top: Handle<Mesh>,
+    desk_leg: Handle<Mesh>,
+    ladder_rail: Handle<Mesh>,
+    ladder_rung: Handle<Mesh>,
+    stair_steps: [Handle<Mesh>; 9],
+    clock_face: Handle<Mesh>,
+    clock_hour_hand: Handle<Mesh>,
+    clock_min_hand: Handle<Mesh>,
+    plaque_body: Handle<Mesh>,
+    plaque_bar1: Handle<Mesh>,
+    plaque_bar2: Handle<Mesh>,
+    exit_sign: Handle<Mesh>,
+    door_post: Handle<Mesh>,
+    door_lintel: Handle<Mesh>,
+    ceiling_light: Handle<Mesh>,
+    pot_base: Handle<Mesh>,
+    pot_foliage: Handle<Mesh>,
+    terminal_base: Handle<Mesh>,
+    terminal_screen: Handle<Mesh>,
+    graffiti_panel: Handle<Mesh>,
+    server_rack: Handle<Mesh>,
+}
+
+/// Shared procedural PBR textures, mipmapped materials, and reusable mesh pool (zero runtime leaks!).
 #[derive(Resource)]
 pub struct ProceduralAssets {
-    pub pool_tile_tex: Handle<Image>,
-    pub backrooms_wall_tex: Handle<Image>,
-    pub backrooms_carpet_tex: Handle<Image>,
-    pub backrooms_ceiling_tex: Handle<Image>,
-    pub checkered_tex: Handle<Image>,
-    pub concrete_tex: Handle<Image>,
-    pub hazard_tex: Handle<Image>,
-    pub server_tex: Handle<Image>,
+    theme_mats: HashMap<RoomTheme, ThemeMaterials>,
+    meshes: SharedMeshes,
     pub pool_water_mat: Handle<StandardMaterial>,
     pub baseboard_mat: Handle<StandardMaterial>,
+    pub hazard_mat: Handle<StandardMaterial>,
     pub weaving_mat: Handle<StandardMaterial>,
     pub void_beacon_mat: Handle<StandardMaterial>,
     pub metal_mat: Handle<StandardMaterial>,
     pub wood_mat: Handle<StandardMaterial>,
+    pub clue_mat: Handle<StandardMaterial>,
+    pub concrete_prop_mat: Handle<StandardMaterial>,
+    pub clock_face_mat: Handle<StandardMaterial>,
+    pub clock_face_clue_mat: Handle<StandardMaterial>,
+    pub dark_hand_mat: Handle<StandardMaterial>,
     pub shadow_mat: Handle<StandardMaterial>,
     pub light_panel_mat: Handle<StandardMaterial>,
     pub warm_troffer_mat: Handle<StandardMaterial>,
@@ -113,144 +187,417 @@ pub struct ProceduralAssets {
     pub plant_mat: Handle<StandardMaterial>,
 }
 
-pub fn setup_procedural_assets(
-    mut commands: Commands,
-    mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    let pool_tile_tex = images.add(build_poolroom_tile_texture());
-    let pool_water_tex = images.add(build_water_caustics_texture());
-    let backrooms_wall_tex = images.add(build_backrooms_wallpaper_texture());
-    let backrooms_carpet_tex = images.add(build_backrooms_carpet_texture());
-    let backrooms_ceiling_tex = images.add(build_acoustic_ceiling_texture());
-    let checkered_tex = images.add(build_checker_texture(
-        [232, 228, 218, 255],
-        [58, 62, 68, 255],
-        32,
-    ));
-    let concrete_tex = images.add(build_concrete_texture());
-    let hazard_tex = images.add(build_hazard_stripe_texture());
-    let server_tex = images.add(build_server_panel_texture());
-    let graffiti_tex = images.add(build_graffiti_texture());
-
-    let pool_water_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.32, 0.86, 0.90, 0.62),
-        base_color_texture: Some(pool_water_tex.clone()),
-        emissive: LinearRgba::new(0.08, 0.32, 0.38, 1.0),
-        perceptual_roughness: 0.08,
-        alpha_mode: AlphaMode::Blend,
-        ..default()
-    });
-    let baseboard_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.34, 0.27, 0.17),
-        perceptual_roughness: 0.78,
-        ..default()
-    });
-    let weaving_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.45, 0.90, 1.0, 0.40),
-        emissive: LinearRgba::new(0.22, 0.82, 1.12, 1.0),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        ..default()
-    });
-    let void_beacon_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.92, 0.98, 1.0, 0.68),
-        emissive: LinearRgba::new(0.75, 1.12, 1.35, 1.0),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        ..default()
-    });
-    let metal_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.72, 0.77, 0.82),
-        metallic: 0.82,
-        perceptual_roughness: 0.25,
-        ..default()
-    });
-    let wood_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.52, 0.39, 0.27),
-        perceptual_roughness: 0.72,
-        ..default()
-    });
-    let shadow_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.02, 0.03, 0.05, 0.88),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        ..default()
-    });
-    let light_panel_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.96, 0.99, 1.0),
-        emissive: LinearRgba::new(2.2, 2.4, 2.3, 1.0),
-        ..default()
-    });
-    let warm_troffer_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(1.0, 0.96, 0.82),
-        emissive: LinearRgba::new(2.4, 2.2, 1.5, 1.0),
-        ..default()
-    });
-    let plaque_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.12, 0.18, 0.24),
-        emissive: LinearRgba::new(0.05, 0.12, 0.18, 1.0),
-        perceptual_roughness: 0.35,
-        ..default()
-    });
-    let terminal_screen_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.18, 0.88, 0.56),
-        emissive: LinearRgba::new(0.22, 1.45, 0.72, 1.0),
-        ..default()
-    });
-    let graffiti_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(graffiti_tex.clone()),
-        emissive: LinearRgba::new(0.28, 0.04, 0.04, 1.0),
-        perceptual_roughness: 0.85,
-        ..default()
-    });
-    let server_rack_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(server_tex.clone()),
-        metallic: 0.55,
-        perceptual_roughness: 0.42,
-        ..default()
-    });
-    let exit_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.92, 0.18, 0.18),
-        emissive: LinearRgba::new(1.7, 0.20, 0.18, 1.0),
-        ..default()
-    });
-    let plant_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.22, 0.48, 0.30),
-        perceptual_roughness: 0.8,
-        ..default()
-    });
-
-    commands.insert_resource(ProceduralAssets {
-        pool_tile_tex,
-        backrooms_wall_tex,
-        backrooms_carpet_tex,
-        backrooms_ceiling_tex,
-        checkered_tex,
-        concrete_tex,
-        hazard_tex,
-        server_tex,
-        pool_water_mat,
-        baseboard_mat,
-        weaving_mat,
-        void_beacon_mat,
-        metal_mat,
-        wood_mat,
-        shadow_mat,
-        light_panel_mat,
-        warm_troffer_mat,
-        plaque_mat,
-        terminal_screen_mat,
-        graffiti_mat,
-        server_rack_mat,
-        exit_mat,
-        plant_mat,
-    });
+impl ProceduralAssets {
+    fn mats_for(&self, theme: RoomTheme) -> &ThemeMaterials {
+        self.theme_mats
+            .get(&theme)
+            .unwrap_or_else(|| &self.theme_mats[&RoomTheme::Poolroom])
+    }
 }
 
-fn make_repeating_image(size: u32, data: Vec<u8>) -> Image {
+impl FromWorld for ProceduralAssets {
+    fn from_world(world: &mut World) -> Self {
+        let (
+            pool_tile_tex,
+            pool_water_tex,
+            backrooms_wall_tex,
+            backrooms_carpet_tex,
+            backrooms_ceiling_tex,
+            checkered_tex,
+            concrete_tex,
+            hazard_tex,
+            server_tex,
+            graffiti_tex,
+        ) = {
+            let mut images = world.resource_mut::<Assets<Image>>();
+            (
+                images.add(build_poolroom_tile_texture()),
+                images.add(build_water_caustics_texture()),
+                images.add(build_backrooms_wallpaper_texture()),
+                images.add(build_backrooms_carpet_texture()),
+                images.add(build_acoustic_ceiling_texture()),
+                images.add(build_checker_texture(
+                    [232, 228, 218, 255],
+                    [58, 62, 68, 255],
+                    32,
+                )),
+                images.add(build_concrete_texture()),
+                images.add(build_hazard_stripe_texture()),
+                images.add(build_server_panel_texture()),
+                images.add(build_graffiti_texture()),
+            )
+        };
+
+        let (
+            theme_mats,
+            pool_water_mat,
+            baseboard_mat,
+            hazard_mat,
+            weaving_mat,
+            void_beacon_mat,
+            metal_mat,
+            wood_mat,
+            clue_mat,
+            concrete_prop_mat,
+            clock_face_mat,
+            clock_face_clue_mat,
+            dark_hand_mat,
+            shadow_mat,
+            light_panel_mat,
+            warm_troffer_mat,
+            plaque_mat,
+            terminal_screen_mat,
+            graffiti_mat,
+            server_rack_mat,
+            exit_mat,
+            plant_mat,
+        ) = {
+            let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+            let floor_uv = Affine2::from_scale(Vec2::new(4.0, 4.0));
+            let wall_uv = Affine2::from_scale(Vec2::new(3.5, 1.35));
+            let ceil_uv = Affine2::from_scale(Vec2::new(4.0, 4.0));
+
+            let mut theme_mats = HashMap::new();
+            for theme in [
+                RoomTheme::Poolroom,
+                RoomTheme::FluorescentHall,
+                RoomTheme::Stairwell,
+                RoomTheme::OfficeLobby,
+                RoomTheme::CheckeredAtrium,
+                RoomTheme::FogCourtyard,
+                RoomTheme::BackstageMaintenance,
+                RoomTheme::ServerCore,
+            ] {
+                let (floor_tex, wall_tex, ceiling_tex, floor_rough) = match theme {
+                    RoomTheme::Poolroom => (
+                        Some(pool_tile_tex.clone()),
+                        Some(pool_tile_tex.clone()),
+                        Some(pool_tile_tex.clone()),
+                        0.18,
+                    ),
+                    RoomTheme::FluorescentHall => (
+                        Some(backrooms_carpet_tex.clone()),
+                        Some(backrooms_wall_tex.clone()),
+                        Some(backrooms_ceiling_tex.clone()),
+                        0.90,
+                    ),
+                    RoomTheme::CheckeredAtrium => (
+                        Some(checkered_tex.clone()),
+                        Some(pool_tile_tex.clone()),
+                        Some(backrooms_ceiling_tex.clone()),
+                        0.35,
+                    ),
+                    RoomTheme::BackstageMaintenance => (
+                        Some(concrete_tex.clone()),
+                        Some(concrete_tex.clone()),
+                        Some(concrete_tex.clone()),
+                        0.85,
+                    ),
+                    RoomTheme::ServerCore => (
+                        Some(concrete_tex.clone()),
+                        Some(server_tex.clone()),
+                        Some(concrete_tex.clone()),
+                        0.55,
+                    ),
+                    _ => (
+                        Some(concrete_tex.clone()),
+                        None,
+                        Some(backrooms_ceiling_tex.clone()),
+                        0.70,
+                    ),
+                };
+                let [fr, fg, fb] = theme.floor_rgb();
+                let [wr, wg, wb] = theme.wall_rgb();
+                let floor = materials.add(StandardMaterial {
+                    base_color: if floor_tex.is_some() {
+                        Color::WHITE
+                    } else {
+                        Color::srgb(fr, fg, fb)
+                    },
+                    base_color_texture: floor_tex,
+                    uv_transform: floor_uv,
+                    perceptual_roughness: floor_rough,
+                    ..default()
+                });
+                let wall = materials.add(StandardMaterial {
+                    base_color: if wall_tex.is_some() {
+                        Color::WHITE
+                    } else {
+                        Color::srgb(wr, wg, wb)
+                    },
+                    base_color_texture: wall_tex,
+                    uv_transform: wall_uv,
+                    perceptual_roughness: if theme == RoomTheme::Poolroom {
+                        0.20
+                    } else {
+                        0.78
+                    },
+                    ..default()
+                });
+                let ceiling = materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: ceiling_tex,
+                    uv_transform: ceil_uv,
+                    perceptual_roughness: 0.85,
+                    ..default()
+                });
+                theme_mats.insert(
+                    theme,
+                    ThemeMaterials {
+                        floor,
+                        wall,
+                        ceiling,
+                    },
+                );
+            }
+
+            let pool_water_mat = materials.add(StandardMaterial {
+                base_color: Color::srgba(0.32, 0.86, 0.90, 0.62),
+                base_color_texture: Some(pool_water_tex),
+                uv_transform: Affine2::from_scale(Vec2::new(2.5, 2.5)),
+                emissive: LinearRgba::new(0.08, 0.32, 0.38, 1.0),
+                perceptual_roughness: 0.08,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            });
+            let baseboard_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.34, 0.27, 0.17),
+                perceptual_roughness: 0.78,
+                ..default()
+            });
+            let hazard_mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(hazard_tex),
+                uv_transform: Affine2::from_scale(Vec2::new(6.0, 0.25)),
+                perceptual_roughness: 0.65,
+                ..default()
+            });
+            let weaving_mat = materials.add(StandardMaterial {
+                base_color: Color::srgba(0.45, 0.90, 1.0, 0.40),
+                emissive: LinearRgba::new(0.22, 0.82, 1.12, 1.0),
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                ..default()
+            });
+            let void_beacon_mat = materials.add(StandardMaterial {
+                base_color: Color::srgba(0.92, 0.98, 1.0, 0.68),
+                emissive: LinearRgba::new(0.75, 1.12, 1.35, 1.0),
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                ..default()
+            });
+            let metal_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.72, 0.77, 0.82),
+                metallic: 0.82,
+                perceptual_roughness: 0.25,
+                ..default()
+            });
+            let wood_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.52, 0.39, 0.27),
+                perceptual_roughness: 0.72,
+                ..default()
+            });
+            let clue_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.85, 0.88, 0.90),
+                emissive: LinearRgba::new(0.022, 0.064, 0.078, 1.0),
+                perceptual_roughness: 0.55,
+                ..default()
+            });
+            let concrete_prop_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.78, 0.80, 0.82),
+                base_color_texture: Some(concrete_tex),
+                perceptual_roughness: 0.76,
+                ..default()
+            });
+            let clock_face_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.95, 0.96, 0.94),
+                perceptual_roughness: 0.45,
+                ..default()
+            });
+            let clock_face_clue_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.95, 0.96, 0.94),
+                emissive: LinearRgba::new(0.02, 0.06, 0.08, 1.0),
+                perceptual_roughness: 0.45,
+                ..default()
+            });
+            let dark_hand_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.12, 0.14, 0.18),
+                perceptual_roughness: 0.5,
+                ..default()
+            });
+            let shadow_mat = materials.add(StandardMaterial {
+                base_color: Color::srgba(0.02, 0.03, 0.05, 0.88),
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                ..default()
+            });
+            let light_panel_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.96, 0.99, 1.0),
+                emissive: LinearRgba::new(2.2, 2.4, 2.3, 1.0),
+                ..default()
+            });
+            let warm_troffer_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(1.0, 0.96, 0.82),
+                emissive: LinearRgba::new(2.4, 2.2, 1.5, 1.0),
+                ..default()
+            });
+            let plaque_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.12, 0.18, 0.24),
+                emissive: LinearRgba::new(0.05, 0.12, 0.18, 1.0),
+                perceptual_roughness: 0.35,
+                ..default()
+            });
+            let terminal_screen_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.18, 0.88, 0.56),
+                emissive: LinearRgba::new(0.22, 1.45, 0.72, 1.0),
+                ..default()
+            });
+            let graffiti_mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(graffiti_tex),
+                emissive: LinearRgba::new(0.28, 0.04, 0.04, 1.0),
+                perceptual_roughness: 0.85,
+                ..default()
+            });
+            let server_rack_mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(server_tex),
+                metallic: 0.55,
+                perceptual_roughness: 0.42,
+                ..default()
+            });
+            let exit_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.92, 0.18, 0.18),
+                emissive: LinearRgba::new(1.7, 0.20, 0.18, 1.0),
+                ..default()
+            });
+            let plant_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.22, 0.48, 0.30),
+                perceptual_roughness: 0.8,
+                ..default()
+            });
+
+            (
+                theme_mats,
+                pool_water_mat,
+                baseboard_mat,
+                hazard_mat,
+                weaving_mat,
+                void_beacon_mat,
+                metal_mat,
+                wood_mat,
+                clue_mat,
+                concrete_prop_mat,
+                clock_face_mat,
+                clock_face_clue_mat,
+                dark_hand_mat,
+                shadow_mat,
+                light_panel_mat,
+                warm_troffer_mat,
+                plaque_mat,
+                terminal_screen_mat,
+                graffiti_mat,
+                server_rack_mat,
+                exit_mat,
+                plant_mat,
+            )
+        };
+
+        let shared_meshes = {
+            let mut m = world.resource_mut::<Assets<Mesh>>();
+            let inner_ew = CHUNK_SIZE - 2.0 * WALL_THICK;
+            let seg_len_ns = (CHUNK_SIZE - DOOR_WIDTH) * 0.5;
+            let seg_len_ew = (inner_ew - DOOR_WIDTH) * 0.5;
+            let stair_steps = std::array::from_fn(|step| {
+                let h = 0.40 * (step as f32 + 1.0);
+                m.add(Cuboid::new(1.5, h, 0.34))
+            });
+            SharedMeshes {
+                floor_plane: m.add(Plane3d::default().mesh().size(CHUNK_SIZE, CHUNK_SIZE)),
+                ceiling_slab: m.add(Cuboid::new(CHUNK_SIZE, 0.20, CHUNK_SIZE)),
+                pool_water_plane: m.add(Plane3d::default().mesh().size(7.2, 7.2)),
+                coping_ns: m.add(Cuboid::new(7.8, 0.14, 0.30)),
+                coping_ew: m.add(Cuboid::new(0.30, 0.14, 7.2)),
+                partition_wall: m.add(Cuboid::new(3.2, WALL_HEIGHT, 0.28)),
+                partition_skirt: m.add(Cuboid::new(3.24, 0.16, 0.32)),
+                troffer_box: m.add(Cuboid::new(1.3, 0.05, 2.4)),
+                conduit_pipe: m.add(Cylinder::new(0.08, inner_ew)),
+                wall_solid_ns: m.add(Cuboid::new(CHUNK_SIZE, WALL_HEIGHT, WALL_THICK)),
+                wall_solid_ew: m.add(Cuboid::new(WALL_THICK, WALL_HEIGHT, inner_ew)),
+                wall_seg_ns: m.add(Cuboid::new(seg_len_ns, WALL_HEIGHT, WALL_THICK)),
+                wall_seg_ew: m.add(Cuboid::new(WALL_THICK, WALL_HEIGHT, seg_len_ew)),
+                wall_lintel_ns: m.add(Cuboid::new(DOOR_WIDTH, 0.90, WALL_THICK)),
+                wall_lintel_ew: m.add(Cuboid::new(WALL_THICK, 0.90, DOOR_WIDTH)),
+                corbel_ns: m.add(Cuboid::new(0.50, 0.36, WALL_THICK + 0.06)),
+                corbel_ew: m.add(Cuboid::new(WALL_THICK + 0.06, 0.36, 0.50)),
+                // Inner-face-only inset skirting (ZERO corner or wall coplanar overlap!)
+                skirt_solid_ns: m.add(Cuboid::new(inner_ew - 0.04, 0.18, 0.03)),
+                skirt_solid_ew: m.add(Cuboid::new(0.03, 0.18, inner_ew - 0.04)),
+                skirt_seg_ns: m.add(Cuboid::new(seg_len_ew - 0.02, 0.18, 0.03)),
+                skirt_seg_ew: m.add(Cuboid::new(0.03, 0.18, seg_len_ew - 0.02)),
+                void_pylon: m.add(Cuboid::new(0.22, 3.6, 0.22)),
+                void_bar: m.add(Cuboid::new(CHUNK_SIZE - 0.5, 0.08, 0.14)),
+                weaving_trim: m.add(Cuboid::new(0.12, WALL_HEIGHT, 0.12)),
+                pillar: m.add(Cuboid::new(0.78, WALL_HEIGHT, 0.78)),
+                inverted_shadow: m.add(Cuboid::new(0.70, 0.02, 2.4)),
+                chair_seat: m.add(Cuboid::new(0.62, 0.08, 0.62)),
+                chair_back: m.add(Cuboid::new(0.62, 0.56, 0.08)),
+                chair_leg: m.add(Cuboid::new(0.07, 0.44, 0.07)),
+                desk_top: m.add(Cuboid::new(1.45, 0.09, 0.78)),
+                desk_leg: m.add(Cuboid::new(0.08, 0.715, 0.08)),
+                ladder_rail: m.add(Cylinder::new(0.035, 2.2)),
+                ladder_rung: m.add(Cylinder::new(0.025, 0.56)),
+                stair_steps,
+                clock_face: m.add(Cylinder::new(0.45, 0.06)),
+                clock_hour_hand: m.add(Cuboid::new(0.055, 0.22, 0.018)),
+                clock_min_hand: m.add(Cuboid::new(0.036, 0.34, 0.018)),
+                plaque_body: m.add(Cuboid::new(1.55, 0.65, 0.05)),
+                plaque_bar1: m.add(Cuboid::new(1.42, 0.08, 0.02)),
+                plaque_bar2: m.add(Cuboid::new(1.15, 0.06, 0.02)),
+                exit_sign: m.add(Cuboid::new(0.95, 0.34, 0.08)),
+                door_post: m.add(Cuboid::new(0.16, 2.41, 0.22)),
+                door_lintel: m.add(Cuboid::new(1.52, 0.18, 0.22)),
+                ceiling_light: m.add(Cuboid::new(2.2, 0.06, 0.55)),
+                pot_base: m.add(Cylinder::new(0.32, 0.48)),
+                pot_foliage: m.add(Sphere::new(0.36)),
+                terminal_base: m.add(Cuboid::new(0.75, 1.05, 0.55)),
+                terminal_screen: m.add(Cuboid::new(0.62, 0.44, 0.06)),
+                graffiti_panel: m.add(Cuboid::new(1.65, 0.92, 0.04)),
+                server_rack: m.add(Cuboid::new(0.95, 2.45, 0.85)),
+            }
+        };
+
+        Self {
+            theme_mats,
+            meshes: shared_meshes,
+            pool_water_mat,
+            baseboard_mat,
+            hazard_mat,
+            weaving_mat,
+            void_beacon_mat,
+            metal_mat,
+            wood_mat,
+            clue_mat,
+            concrete_prop_mat,
+            clock_face_mat,
+            clock_face_clue_mat,
+            dark_hand_mat,
+            shadow_mat,
+            light_panel_mat,
+            warm_troffer_mat,
+            plaque_mat,
+            terminal_screen_mat,
+            graffiti_mat,
+            server_rack_mat,
+            exit_mat,
+            plant_mat,
+        }
+    }
+}
+
+/// Build a repeating procedural RGBA8 sRGB texture with a full box-filtered mipmap chain and
+/// trilinear + 4x anisotropic sampling (eliminates rotational moiré shimmering on all 5 platforms!).
+fn make_repeating_image(size: u32, base_rgba: Vec<u8>) -> Image {
     let mut img = Image::new(
         Extent3d {
             width: size,
@@ -258,14 +605,53 @@ fn make_repeating_image(size: u32, data: Vec<u8>) -> Image {
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        data,
+        base_rgba,
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
     );
+
+    let mut cur_w = size as usize;
+    let mut cur_h = size as usize;
+    let mut prev = img.data.clone();
+    let mut mip_count = 1u32;
+
+    while cur_w > 1 || cur_h > 1 {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let mut next = Vec::with_capacity(next_w * next_h * 4);
+        for y in 0..next_h {
+            let sy0 = (y * 2).min(cur_h - 1);
+            let sy1 = (y * 2 + 1).min(cur_h - 1);
+            for x in 0..next_w {
+                let sx0 = (x * 2).min(cur_w - 1);
+                let sx1 = (x * 2 + 1).min(cur_w - 1);
+                let i00 = (sy0 * cur_w + sx0) * 4;
+                let i10 = (sy0 * cur_w + sx1) * 4;
+                let i01 = (sy1 * cur_w + sx0) * 4;
+                let i11 = (sy1 * cur_w + sx1) * 4;
+                for c in 0..4 {
+                    let sum = prev[i00 + c] as u32
+                        + prev[i10 + c] as u32
+                        + prev[i01 + c] as u32
+                        + prev[i11 + c] as u32;
+                    next.push(((sum + 2) / 4) as u8);
+                }
+            }
+        }
+        img.data.extend_from_slice(&next);
+        prev = next;
+        cur_w = next_w;
+        cur_h = next_h;
+        mip_count += 1;
+    }
+
+    img.texture_descriptor.mip_level_count = mip_count;
     img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
-        ..default()
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 4,
+        ..ImageSamplerDescriptor::linear()
     });
     img
 }
@@ -339,7 +725,6 @@ fn build_backrooms_wallpaper_texture() -> Image {
             let cx = (x % 32) as i32 - 16;
             let cy = (y % 32) as i32 - 16;
             let diamond = (cx.abs() + cy.abs()) == 7 || (cx.abs() + cy.abs()) == 8;
-            // Subtle bottom damp water-damage stain darkening
             let damp = if y > 210 {
                 (y - 210) as f32 * 0.65
             } else {
@@ -490,49 +875,65 @@ fn build_checker_texture(a: [u8; 4], b: [u8; 4], cell: usize) -> Image {
     make_repeating_image(size as u32, data)
 }
 
-/// Synchronize dirty chunks from `DreamDirector` into live Backrooms/Poolrooms 3D meshes.
+/// Synchronize dirty or newly nearby chunks from `DreamDirector` into live 3D meshes while
+/// distance-culling chunks beyond Chebyshev distance 3 (zero entity/light bloat!).
 pub fn sync_dream_chunks(
     mut commands: Commands,
+    state: Res<State<GameState>>,
     mut session: ResMut<GameSession>,
     assets: Res<ProceduralAssets>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
     existing_roots: Query<(Entity, &ChunkRoot)>,
 ) {
-    let dirty_coords: Vec<ChunkCoord> = session
+    if *state.get() == GameState::Bedroom {
+        return;
+    }
+
+    let center = session.current_chunk;
+    let allow_cull = *state.get() != GameState::Awakening;
+
+    let mut spawned: HashMap<ChunkCoord, Entity> = HashMap::new();
+    for (entity, root) in &existing_roots {
+        if allow_cull && root.coord.chebyshev_distance(center) > CHUNK_CULL_RADIUS {
+            commands.entity(entity).despawn_recursive();
+        } else {
+            spawned.insert(root.coord, entity);
+        }
+    }
+
+    let to_build: Vec<ChunkCoord> = session
         .director
         .chunks
         .values()
-        .filter(|c| c.dirty_render)
+        .filter(|c| {
+            c.coord.chebyshev_distance(center) <= CHUNK_CULL_RADIUS
+                && (c.dirty_render || !spawned.contains_key(&c.coord))
+        })
         .map(|c| c.coord)
         .collect();
 
-    if dirty_coords.is_empty() {
+    if to_build.is_empty() {
         return;
     }
 
     let hint_glow = session.config.difficulty.flaw_hint_glow();
-    for coord in dirty_coords {
-        for (entity, root) in &existing_roots {
-            if root.coord == coord {
-                commands.entity(entity).despawn_recursive();
-            }
+    for coord in to_build {
+        if let Some(old_entity) = spawned.remove(&coord) {
+            commands.entity(old_entity).despawn_recursive();
         }
         if let Some(chunk) = session.director.chunks.get_mut(&coord) {
             chunk.dirty_render = false;
             let lifecycle = chunk.lifecycle;
             let bp = chunk.blueprint.clone();
             match bp {
-                None => spawn_pending_void_chunk(&mut commands, coord, &assets, &mut meshes),
+                None => spawn_pending_void_chunk(&mut commands, coord, &assets),
                 Some(blueprint) => spawn_blueprint_chunk(
                     &mut commands,
                     coord,
+                    center,
                     lifecycle,
                     &blueprint,
                     hint_glow,
                     &assets,
-                    &mut meshes,
-                    &mut materials,
                 ),
             }
         }
@@ -543,12 +944,9 @@ fn spawn_pending_void_chunk(
     commands: &mut Commands,
     coord: ChunkCoord,
     assets: &ProceduralAssets,
-    meshes: &mut Assets<Mesh>,
 ) {
     let [cx, cz] = coord.world_center();
     let half = CHUNK_SIZE * 0.5;
-    let pylon_mesh = meshes.add(Cuboid::new(0.22, 3.6, 0.22));
-    let bar_mesh = meshes.add(Cuboid::new(CHUNK_SIZE, 0.08, 0.14));
 
     commands
         .spawn((
@@ -568,7 +966,7 @@ fn spawn_pending_void_chunk(
             .enumerate()
             {
                 parent.spawn((
-                    Mesh3d(pylon_mesh.clone()),
+                    Mesh3d(assets.meshes.void_pylon.clone()),
                     MeshMaterial3d(assets.void_beacon_mat.clone()),
                     Transform::from_xyz(dx, 1.8, dz),
                     PendingVoidBeacon {
@@ -578,14 +976,14 @@ fn spawn_pending_void_chunk(
                 ));
             }
             parent.spawn((
-                Mesh3d(bar_mesh.clone()),
+                Mesh3d(assets.meshes.void_bar.clone()),
                 MeshMaterial3d(assets.weaving_mat.clone()),
-                Transform::from_xyz(0.0, 0.05, -half + 0.2),
+                Transform::from_xyz(0.0, 0.06, -half + 0.2),
             ));
             parent.spawn((
-                Mesh3d(bar_mesh),
+                Mesh3d(assets.meshes.void_bar.clone()),
                 MeshMaterial3d(assets.weaving_mat.clone()),
-                Transform::from_xyz(0.0, 0.05, half - 0.2),
+                Transform::from_xyz(0.0, 0.06, half - 0.2),
             ));
             parent.spawn((
                 Transform::from_xyz(0.0, 1.8, 0.0),
@@ -597,6 +995,7 @@ fn spawn_pending_void_chunk(
                     anomaly: AnomalyKind::WeavingGlitch,
                     sign_text: Some("UNWOVEN FRONTIER — SPRINT THROUGH OR CAPTURE".to_string()),
                     flaw_hint: Some("Ungenerated AI void seam".to_string()),
+                    center_offset: Vec3::ZERO,
                     half_extents: Vec3::new(4.8, 2.2, 4.8),
                     is_bedroom_sixth_flaw: false,
                 },
@@ -608,148 +1007,64 @@ fn spawn_pending_void_chunk(
 fn spawn_blueprint_chunk(
     commands: &mut Commands,
     coord: ChunkCoord,
+    player_chunk: ChunkCoord,
     lifecycle: ChunkLifecycle,
     bp: &ChunkBlueprint,
     hint_glow: f32,
     assets: &ProceduralAssets,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
 ) {
     let [cx, cz] = coord.world_center();
     let half = CHUNK_SIZE * 0.5;
-    let wall_h = 3.85;
     let is_weaving = matches!(lifecycle, ChunkLifecycle::Weaving { .. });
+    let tm = assets.mats_for(bp.theme);
 
-    let (floor_tex, wall_tex, ceiling_tex, floor_rough) = match bp.theme {
-        RoomTheme::Poolroom => (
-            Some(assets.pool_tile_tex.clone()),
-            Some(assets.pool_tile_tex.clone()),
-            Some(assets.pool_tile_tex.clone()),
-            0.18,
-        ),
-        RoomTheme::FluorescentHall => (
-            Some(assets.backrooms_carpet_tex.clone()),
-            Some(assets.backrooms_wall_tex.clone()),
-            Some(assets.backrooms_ceiling_tex.clone()),
-            0.90,
-        ),
-        RoomTheme::CheckeredAtrium => (
-            Some(assets.checkered_tex.clone()),
-            Some(assets.pool_tile_tex.clone()),
-            Some(assets.backrooms_ceiling_tex.clone()),
-            0.35,
-        ),
-        RoomTheme::BackstageMaintenance => (
-            Some(assets.concrete_tex.clone()),
-            Some(assets.concrete_tex.clone()),
-            Some(assets.concrete_tex.clone()),
-            0.85,
-        ),
-        RoomTheme::ServerCore => (
-            Some(assets.concrete_tex.clone()),
-            Some(assets.server_tex.clone()),
-            Some(assets.concrete_tex.clone()),
-            0.55,
-        ),
-        _ => (
-            Some(assets.concrete_tex.clone()),
-            None,
-            Some(assets.backrooms_ceiling_tex.clone()),
-            0.70,
-        ),
-    };
-
-    let [fr, fg, fb] = bp.theme.floor_rgb();
     let floor_mat = if is_weaving {
         assets.weaving_mat.clone()
     } else {
-        materials.add(StandardMaterial {
-            base_color: if floor_tex.is_some() {
-                Color::WHITE
-            } else {
-                Color::srgb(fr, fg, fb)
-            },
-            base_color_texture: floor_tex,
-            perceptual_roughness: floor_rough,
-            ..default()
-        })
+        tm.floor.clone()
     };
-
-    let [wr, wg, wb] = bp.theme.wall_rgb();
     let wall_mat = if is_weaving {
         assets.weaving_mat.clone()
     } else {
-        materials.add(StandardMaterial {
-            base_color: if wall_tex.is_some() {
-                Color::WHITE
-            } else {
-                Color::srgb(wr, wg, wb)
-            },
-            base_color_texture: wall_tex,
-            perceptual_roughness: if bp.theme == RoomTheme::Poolroom {
-                0.20
-            } else {
-                0.78
-            },
-            ..default()
-        })
+        tm.wall.clone()
     };
-
     let ceiling_mat = if is_weaving {
         assets.weaving_mat.clone()
     } else {
-        materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: ceiling_tex,
-            perceptual_roughness: 0.85,
-            ..default()
-        })
+        tm.ceiling.clone()
     };
-
-    let hazard_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(assets.hazard_tex.clone()),
-        perceptual_roughness: 0.65,
-        ..default()
-    });
 
     let initial_scale_y = match lifecycle {
         ChunkLifecycle::Weaving { progress } => 0.1 + progress * 0.9,
         _ => 1.0,
     };
 
-    let escher_rot = match bp.non_euclidean {
-        NonEuclideanEffect::EscherTilt { degrees } => Quat::from_rotation_z(degrees.to_radians()),
-        _ => Quat::IDENTITY,
-    };
-
+    // Keep outer chunk shell 100% axis-aligned & watertight with adjacent chunks (ZERO skybox tears!).
     let mut root_entity = commands.spawn((
         DreamWorldEntity,
         ChunkRoot { coord },
-        Transform::from_xyz(cx, 0.0, cz)
-            .with_rotation(escher_rot)
-            .with_scale(Vec3::new(1.0, initial_scale_y, 1.0)),
+        Transform::from_xyz(cx, 0.0, cz).with_scale(Vec3::new(1.0, initial_scale_y, 1.0)),
         Visibility::default(),
     ));
     if is_weaving {
         root_entity.insert(WeavingVisual { coord });
-    } else if bp.non_euclidean == NonEuclideanEffect::BreathingStretch {
-        root_entity.insert(BreathingRoom {
-            phase: (coord.x * 3 + coord.z * 5) as f32,
-        });
     }
+
+    let is_breathing = !is_weaving && bp.non_euclidean == NonEuclideanEffect::BreathingStretch;
+    let is_escher = !is_weaving && bp.non_euclidean == NonEuclideanEffect::EscherTilt;
+    let breath_phase = (coord.x * 3 + coord.z * 5) as f32;
 
     root_entity.with_children(|parent| {
         // Floor slab
         parent.spawn((
-            Mesh3d(meshes.add(Plane3d::default().mesh().size(CHUNK_SIZE, CHUNK_SIZE))),
+            Mesh3d(assets.meshes.floor_plane.clone()),
             MeshMaterial3d(floor_mat),
         ));
 
         // Poolrooms Level 37 signature shallow glowing caustic water basin + coping ledges!
         if bp.theme == RoomTheme::Poolroom && !is_weaving {
             parent.spawn((
-                Mesh3d(meshes.add(Plane3d::default().mesh().size(7.2, 7.2))),
+                Mesh3d(assets.meshes.pool_water_plane.clone()),
                 MeshMaterial3d(assets.pool_water_mat.clone()),
                 Transform::from_xyz(0.0, 0.10, 0.0),
                 PoolWaterSurface {
@@ -757,17 +1072,17 @@ fn spawn_blueprint_chunk(
                     phase: (coord.x + coord.z) as f32 * 0.8,
                 },
             ));
-            // Raised white tiled pool border coping
-            for (px, pz, sx, sz) in [
-                (0.0, -3.75, 7.8, 0.30),
-                (0.0, 3.75, 7.8, 0.30),
-                (-3.75, 0.0, 0.30, 7.2),
-                (3.75, 0.0, 0.30, 7.2),
+            // Raised white tiled pool border coping (lifted 2mm off floor -> zero Z-fighting!)
+            for (px, pz, mesh) in [
+                (0.0, -3.75, assets.meshes.coping_ns.clone()),
+                (0.0, 3.75, assets.meshes.coping_ns.clone()),
+                (-3.75, 0.0, assets.meshes.coping_ew.clone()),
+                (3.75, 0.0, assets.meshes.coping_ew.clone()),
             ] {
                 parent.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(sx, 0.14, sz))),
+                    Mesh3d(mesh),
                     MeshMaterial3d(wall_mat.clone()),
-                    Transform::from_xyz(px, 0.07, pz),
+                    Transform::from_xyz(px, 0.072, pz),
                 ));
             }
         }
@@ -776,24 +1091,25 @@ fn spawn_blueprint_chunk(
         if bp.theme == RoomTheme::FluorescentHall && !is_weaving && !(coord.x == 0 && coord.z == 0)
         {
             parent.spawn((
-                Mesh3d(meshes.add(Cuboid::new(3.2, wall_h, 0.28))),
+                Mesh3d(assets.meshes.partition_wall.clone()),
                 MeshMaterial3d(wall_mat.clone()),
-                Transform::from_xyz(0.0, wall_h * 0.5, 0.6),
+                Transform::from_xyz(0.0, WALL_HEIGHT * 0.5, 0.6),
                 WallCollider {
                     min: Vec2::new(cx - 1.6, cz + 0.46),
                     max: Vec2::new(cx + 1.6, cz + 0.74),
                 },
             ));
             parent.spawn((
-                Mesh3d(meshes.add(Cuboid::new(3.24, 0.16, 0.32))),
+                Mesh3d(assets.meshes.partition_skirt.clone()),
                 MeshMaterial3d(assets.baseboard_mat.clone()),
-                Transform::from_xyz(0.0, 0.08, 0.6),
+                Transform::from_xyz(0.0, 0.082, 0.6),
             ));
             for x_off in [-2.6, 2.6] {
                 parent.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(1.3, 0.05, 2.4))),
+                    Mesh3d(assets.meshes.troffer_box.clone()),
                     MeshMaterial3d(assets.warm_troffer_mat.clone()),
-                    Transform::from_xyz(x_off, wall_h - 0.03, -1.6),
+                    // 3.5cm clearance below ceiling slab -> ZERO Z-fighting!
+                    Transform::from_xyz(x_off, WALL_HEIGHT - 0.06, -1.6),
                 ));
             }
         }
@@ -806,30 +1122,43 @@ fn spawn_blueprint_chunk(
         {
             for px in [-3.2, 3.2] {
                 parent.spawn((
-                    Mesh3d(meshes.add(Cylinder::new(0.08, CHUNK_SIZE))),
+                    Mesh3d(assets.meshes.conduit_pipe.clone()),
                     MeshMaterial3d(assets.metal_mat.clone()),
-                    Transform::from_xyz(px, wall_h - 0.32, 0.0)
+                    Transform::from_xyz(px, WALL_HEIGHT - 0.34, 0.0)
                         .with_rotation(Quat::from_rotation_x(FRAC_PI_2)),
                 ));
             }
         }
 
-        // Ceiling slab
+        // Ceiling slab (interior breathing bobs ceiling subtly without tearing outer wall seams!)
         if bp.theme != RoomTheme::FogCourtyard {
-            parent.spawn((
-                Mesh3d(meshes.add(Cuboid::new(CHUNK_SIZE, 0.2, CHUNK_SIZE))),
+            let ceil_base_y = WALL_HEIGHT + 0.10;
+            let mut ceil_ent = parent.spawn((
+                Mesh3d(assets.meshes.ceiling_slab.clone()),
                 MeshMaterial3d(ceiling_mat),
-                Transform::from_xyz(0.0, wall_h + 0.1, 0.0),
+                Transform::from_xyz(0.0, ceil_base_y, 0.0),
             ));
+            if is_breathing {
+                ceil_ent.insert(BreathingInterior {
+                    base_y: ceil_base_y,
+                    phase: breath_phase,
+                });
+            }
         }
 
-        let skirt_mat = match bp.theme {
-            RoomTheme::FluorescentHall => Some(assets.baseboard_mat.clone()),
-            RoomTheme::BackstageMaintenance | RoomTheme::ServerCore => Some(hazard_mat),
-            _ => None,
+        let skirt_mat = if is_weaving {
+            None
+        } else {
+            match bp.theme {
+                RoomTheme::FluorescentHall => Some(assets.baseboard_mat.clone()),
+                RoomTheme::BackstageMaintenance | RoomTheme::ServerCore => {
+                    Some(assets.hazard_mat.clone())
+                }
+                _ => None,
+            }
         };
 
-        // Cardinal walls with walkable 3.4m doorways (reconciled with neighbors in DreamDirector!)
+        // Cardinal walls with walkable 3.4m doorways & ZERO corner Z-fighting!
         for (side, open) in [
             (0u8, bp.doors.north),
             (1u8, bp.doors.south),
@@ -838,18 +1167,17 @@ fn spawn_blueprint_chunk(
         ] {
             spawn_cardinal_wall(
                 parent,
-                meshes,
+                assets,
                 wall_mat.clone(),
                 skirt_mat.clone(),
                 Vec2::new(cx, cz),
                 side,
                 open,
-                wall_h,
                 bp.theme == RoomTheme::Poolroom,
             );
         }
 
-        // Atmospheric light
+        // Atmospheric light (range 12.5m; visibility toggled so <= 9 lights active at any time!)
         let [lr, lg, lb] = bp.light_rgb;
         let intensity = match bp.theme {
             RoomTheme::ServerCore => 650_000.0,
@@ -857,15 +1185,22 @@ fn spawn_blueprint_chunk(
             RoomTheme::FluorescentHall => 1_150_000.0,
             _ => 1_350_000.0,
         };
+        let initial_vis = if coord.chebyshev_distance(player_chunk) <= CHUNK_LIGHT_RADIUS {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
         parent.spawn((
+            ChunkLight { coord },
             PointLight {
                 intensity,
-                range: 19.0,
+                range: 12.5,
                 shadows_enabled: false,
                 color: Color::srgb(lr, lg, lb),
                 ..default()
             },
-            Transform::from_xyz(0.0, wall_h - 0.45, 0.0),
+            Transform::from_xyz(0.0, WALL_HEIGHT - 0.45, 0.0),
+            initial_vis,
         ));
 
         if is_weaving {
@@ -879,6 +1214,7 @@ fn spawn_blueprint_chunk(
                     anomaly: AnomalyKind::WeavingGlitch,
                     sign_text: Some("TERRAIN STILL MATERIALIZING — CAPTURE NOW".to_string()),
                     flaw_hint: Some("Caught dream room mid-generation".to_string()),
+                    center_offset: Vec3::ZERO,
                     half_extents: Vec3::new(4.2, 2.0, 4.2),
                     is_bedroom_sixth_flaw: false,
                 },
@@ -887,22 +1223,29 @@ fn spawn_blueprint_chunk(
 
         for (idx, prop) in bp.props.iter().enumerate() {
             spawn_prop_geometry(
-                parent, coord, idx, prop, is_weaving, hint_glow, assets, meshes, materials,
+                parent,
+                coord,
+                idx,
+                prop,
+                bp.theme,
+                is_weaving,
+                is_escher,
+                hint_glow,
+                assets,
             );
         }
 
         if is_weaving {
-            let trim = meshes.add(Cuboid::new(0.12, wall_h, 0.12));
             for (dx, dz) in [
-                (-half + 0.15, -half + 0.15),
-                (half - 0.15, -half + 0.15),
-                (-half + 0.15, half - 0.15),
-                (half - 0.15, half - 0.15),
+                (-half + 0.30, -half + 0.30),
+                (half - 0.30, -half + 0.30),
+                (-half + 0.30, half - 0.30),
+                (half - 0.30, half - 0.30),
             ] {
                 parent.spawn((
-                    Mesh3d(trim.clone()),
+                    Mesh3d(assets.meshes.weaving_trim.clone()),
                     MeshMaterial3d(assets.void_beacon_mat.clone()),
-                    Transform::from_xyz(dx, wall_h * 0.5, dz),
+                    Transform::from_xyz(dx, WALL_HEIGHT * 0.5, dz),
                 ));
             }
         }
@@ -912,143 +1255,169 @@ fn spawn_blueprint_chunk(
 #[allow(clippy::too_many_arguments)]
 fn spawn_cardinal_wall(
     parent: &mut ChildBuilder,
-    meshes: &mut Assets<Mesh>,
+    assets: &ProceduralAssets,
     mat: Handle<StandardMaterial>,
     skirt_mat: Option<Handle<StandardMaterial>>,
     chunk_center: Vec2,
     side: u8,
     has_door: bool,
-    wall_h: f32,
     arched_pool_header: bool,
 ) {
     let half = CHUNK_SIZE * 0.5;
-    let thick = 0.24;
-    let door_w = 3.4;
-    let seg_len = (CHUNK_SIZE - door_w) * 0.5;
-    let seg_offset = (door_w + seg_len) * 0.5;
+    let inner_ew = CHUNK_SIZE - 2.0 * WALL_THICK;
+    let seg_len_ns = (CHUNK_SIZE - DOOR_WIDTH) * 0.5;
+    let seg_off_ns = (DOOR_WIDTH + seg_len_ns) * 0.5;
+    let seg_len_ew = (inner_ew - DOOR_WIDTH) * 0.5;
+    let seg_off_ew = (DOOR_WIDTH + seg_len_ew) * 0.5;
 
     let spawn_box =
-        |p: &mut ChildBuilder, m: &mut Assets<Mesh>, local: Vec3, size: Vec3, collide: bool| {
+        |p: &mut ChildBuilder, mesh: Handle<Mesh>, local: Vec3, collider_size: Option<Vec2>| {
             let mut ent = p.spawn((
-                Mesh3d(m.add(Cuboid::new(size.x, size.y, size.z))),
+                Mesh3d(mesh),
                 MeshMaterial3d(mat.clone()),
                 Transform::from_translation(local),
             ));
-            if collide {
+            if let Some(sz) = collider_size {
                 let wx = chunk_center.x + local.x;
                 let wz = chunk_center.y + local.z;
                 ent.insert(WallCollider {
-                    min: Vec2::new(wx - size.x * 0.5, wz - size.z * 0.5),
-                    max: Vec2::new(wx + size.x * 0.5, wz + size.z * 0.5),
+                    min: Vec2::new(wx - sz.x * 0.5, wz - sz.y * 0.5),
+                    max: Vec2::new(wx + sz.x * 0.5, wz + sz.y * 0.5),
                 });
-                if let Some(sk) = &skirt_mat {
-                    p.spawn((
-                        Mesh3d(m.add(Cuboid::new(size.x + 0.02, 0.18, size.z + 0.04))),
-                        MeshMaterial3d(sk.clone()),
-                        Transform::from_xyz(local.x, 0.09, local.z),
-                    ));
-                }
             }
         };
 
     match side {
         0 | 1 => {
+            // North / South walls span full CHUNK_SIZE along X.
             let z = if side == 0 {
-                -half + thick * 0.5
+                -half + WALL_THICK * 0.5
             } else {
-                half - thick * 0.5
+                half - WALL_THICK * 0.5
+            };
+            let skirt_z = if side == 0 {
+                -half + WALL_THICK + 0.017
+            } else {
+                half - WALL_THICK - 0.017
             };
             if has_door {
                 spawn_box(
                     parent,
-                    meshes,
-                    Vec3::new(-seg_offset, wall_h * 0.5, z),
-                    Vec3::new(seg_len, wall_h, thick),
-                    true,
+                    assets.meshes.wall_seg_ns.clone(),
+                    Vec3::new(-seg_off_ns, WALL_HEIGHT * 0.5, z),
+                    Some(Vec2::new(seg_len_ns, WALL_THICK)),
                 );
                 spawn_box(
                     parent,
-                    meshes,
-                    Vec3::new(seg_offset, wall_h * 0.5, z),
-                    Vec3::new(seg_len, wall_h, thick),
-                    true,
+                    assets.meshes.wall_seg_ns.clone(),
+                    Vec3::new(seg_off_ns, WALL_HEIGHT * 0.5, z),
+                    Some(Vec2::new(seg_len_ns, WALL_THICK)),
                 );
                 spawn_box(
                     parent,
-                    meshes,
-                    Vec3::new(0.0, wall_h - 0.45, z),
-                    Vec3::new(door_w, 0.9, thick),
-                    false,
+                    assets.meshes.wall_lintel_ns.clone(),
+                    Vec3::new(0.0, WALL_HEIGHT - 0.45, z),
+                    None,
                 );
-                // Stepped Poolrooms archway corbels
+                if let Some(sk) = &skirt_mat {
+                    for sx in [-seg_off_ew, seg_off_ew] {
+                        parent.spawn((
+                            Mesh3d(assets.meshes.skirt_seg_ns.clone()),
+                            MeshMaterial3d(sk.clone()),
+                            Transform::from_xyz(sx, 0.092, skirt_z),
+                        ));
+                    }
+                }
                 if arched_pool_header {
                     for sx in [-1.45, 1.45] {
                         spawn_box(
                             parent,
-                            meshes,
-                            Vec3::new(sx, wall_h - 1.08, z),
-                            Vec3::new(0.50, 0.36, thick + 0.06),
-                            false,
+                            assets.meshes.corbel_ns.clone(),
+                            Vec3::new(sx, WALL_HEIGHT - 1.08, z),
+                            None,
                         );
                     }
                 }
             } else {
                 spawn_box(
                     parent,
-                    meshes,
-                    Vec3::new(0.0, wall_h * 0.5, z),
-                    Vec3::new(CHUNK_SIZE, wall_h, thick),
-                    true,
+                    assets.meshes.wall_solid_ns.clone(),
+                    Vec3::new(0.0, WALL_HEIGHT * 0.5, z),
+                    Some(Vec2::new(CHUNK_SIZE, WALL_THICK)),
                 );
+                if let Some(sk) = &skirt_mat {
+                    parent.spawn((
+                        Mesh3d(assets.meshes.skirt_solid_ns.clone()),
+                        MeshMaterial3d(sk.clone()),
+                        Transform::from_xyz(0.0, 0.092, skirt_z),
+                    ));
+                }
             }
         }
         _ => {
+            // East / West walls are INSET along Z by WALL_THICK at both ends -> ZERO corner Z-fighting!
             let x = if side == 2 {
-                half - thick * 0.5
+                half - WALL_THICK * 0.5
             } else {
-                -half + thick * 0.5
+                -half + WALL_THICK * 0.5
+            };
+            let skirt_x = if side == 2 {
+                half - WALL_THICK - 0.017
+            } else {
+                -half + WALL_THICK + 0.017
             };
             if has_door {
                 spawn_box(
                     parent,
-                    meshes,
-                    Vec3::new(x, wall_h * 0.5, -seg_offset),
-                    Vec3::new(thick, wall_h, seg_len),
-                    true,
+                    assets.meshes.wall_seg_ew.clone(),
+                    Vec3::new(x, WALL_HEIGHT * 0.5, -seg_off_ew),
+                    Some(Vec2::new(WALL_THICK, seg_len_ew)),
                 );
                 spawn_box(
                     parent,
-                    meshes,
-                    Vec3::new(x, wall_h * 0.5, seg_offset),
-                    Vec3::new(thick, wall_h, seg_len),
-                    true,
+                    assets.meshes.wall_seg_ew.clone(),
+                    Vec3::new(x, WALL_HEIGHT * 0.5, seg_off_ew),
+                    Some(Vec2::new(WALL_THICK, seg_len_ew)),
                 );
                 spawn_box(
                     parent,
-                    meshes,
-                    Vec3::new(x, wall_h - 0.45, 0.0),
-                    Vec3::new(thick, 0.9, door_w),
-                    false,
+                    assets.meshes.wall_lintel_ew.clone(),
+                    Vec3::new(x, WALL_HEIGHT - 0.45, 0.0),
+                    None,
                 );
+                if let Some(sk) = &skirt_mat {
+                    for sz in [-seg_off_ew, seg_off_ew] {
+                        parent.spawn((
+                            Mesh3d(assets.meshes.skirt_seg_ew.clone()),
+                            MeshMaterial3d(sk.clone()),
+                            Transform::from_xyz(skirt_x, 0.092, sz),
+                        ));
+                    }
+                }
                 if arched_pool_header {
                     for sz in [-1.45, 1.45] {
                         spawn_box(
                             parent,
-                            meshes,
-                            Vec3::new(x, wall_h - 1.08, sz),
-                            Vec3::new(thick + 0.06, 0.36, 0.50),
-                            false,
+                            assets.meshes.corbel_ew.clone(),
+                            Vec3::new(x, WALL_HEIGHT - 1.08, sz),
+                            None,
                         );
                     }
                 }
             } else {
                 spawn_box(
                     parent,
-                    meshes,
-                    Vec3::new(x, wall_h * 0.5, 0.0),
-                    Vec3::new(thick, wall_h, CHUNK_SIZE),
-                    true,
+                    assets.meshes.wall_solid_ew.clone(),
+                    Vec3::new(x, WALL_HEIGHT * 0.5, 0.0),
+                    Some(Vec2::new(WALL_THICK, inner_ew)),
                 );
+                if let Some(sk) = &skirt_mat {
+                    parent.spawn((
+                        Mesh3d(assets.meshes.skirt_solid_ew.clone()),
+                        MeshMaterial3d(sk.clone()),
+                        Transform::from_xyz(skirt_x, 0.092, 0.0),
+                    ));
+                }
             }
         }
     }
@@ -1060,48 +1429,68 @@ fn spawn_prop_geometry(
     coord: ChunkCoord,
     idx: usize,
     prop: &dream_core::blueprint::PropSpec,
+    theme: RoomTheme,
     is_weaving: bool,
+    is_escher_room: bool,
     hint_glow: f32,
     assets: &ProceduralAssets,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
 ) {
     let mut pos = Vec3::new(prop.pos[0], prop.pos[1], prop.pos[2]);
     let mut rot = Quat::from_rotation_y(prop.rot_y);
     if prop.anomaly == AnomalyKind::UpsideDownProp {
         rot *= Quat::from_rotation_z(PI);
         pos.y = pos.y.max(0.85);
+    } else if is_escher_room
+        && matches!(
+            prop.kind,
+            PropKind::ExitSign | PropKind::Chair | PropKind::Desk | PropKind::DoorFrame
+        )
+    {
+        // Tilt interior furnishings subtly inside Escher rooms while keeping outer walls watertight!
+        rot *= Quat::from_rotation_z(5.5_f32.to_radians());
     }
 
-    let clue_emissive = if prop.anomaly.is_flaw() && hint_glow > 0.01 {
-        LinearRgba::new(0.15 * hint_glow, 0.45 * hint_glow, 0.55 * hint_glow, 1.0)
-    } else {
-        LinearRgba::BLACK
+    let has_clue = prop.anomaly.is_flaw() && hint_glow > 0.01;
+    let pick_mat = |normal: &Handle<StandardMaterial>| -> Handle<StandardMaterial> {
+        if is_weaving {
+            assets.weaving_mat.clone()
+        } else {
+            normal.clone()
+        }
     };
 
     let base_mat = if is_weaving {
         assets.weaving_mat.clone()
-    } else if prop.anomaly.is_flaw() && hint_glow > 0.01 {
-        materials.add(StandardMaterial {
-            base_color: Color::srgb(0.85, 0.88, 0.90),
-            emissive: clue_emissive,
-            perceptual_roughness: 0.55,
-            ..default()
-        })
+    } else if has_clue {
+        assets.clue_mat.clone()
     } else {
         assets.wood_mat.clone()
     };
+    let structural_mat = if is_weaving {
+        assets.weaving_mat.clone()
+    } else if has_clue {
+        assets.clue_mat.clone()
+    } else if matches!(theme, RoomTheme::Poolroom | RoomTheme::FluorescentHall | RoomTheme::CheckeredAtrium) {
+        assets.mats_for(theme).wall.clone()
+    } else {
+        assets.concrete_prop_mat.clone()
+    };
 
-    let half_extents = match prop.kind {
-        PropKind::Pillar => Vec3::new(0.65, 1.9, 0.65),
-        PropKind::Staircase => Vec3::new(1.1, 1.8, 1.7),
-        PropKind::DoorFrame => Vec3::new(0.95, 1.4, 0.45),
-        PropKind::ServerRack => Vec3::new(0.75, 1.3, 0.65),
-        PropKind::Terminal => Vec3::new(0.65, 0.95, 0.65),
-        PropKind::Plaque | PropKind::ExitSign | PropKind::WallClock | PropKind::Graffiti => {
-            Vec3::new(0.95, 0.72, 0.55)
-        }
-        _ => Vec3::new(0.85, 0.95, 0.85),
+    // Unscaled local-space center offset & half-extents (OBB raycast accounts for live rotation & scale!)
+    let (center_offset, half_extents) = match prop.kind {
+        PropKind::Pillar => (Vec3::new(0.0, WALL_HEIGHT * 0.5, 0.0), Vec3::new(0.55, WALL_HEIGHT * 0.5, 0.55)),
+        PropKind::Chair => (Vec3::new(0.0, 0.56, 0.0), Vec3::new(0.45, 0.62, 0.45)),
+        PropKind::Desk => (Vec3::new(0.0, 0.42, 0.0), Vec3::new(0.85, 0.52, 0.55)),
+        PropKind::PoolLadder => (Vec3::new(0.0, 1.1, 0.0), Vec3::new(0.45, 1.15, 0.35)),
+        PropKind::Staircase => (Vec3::new(0.0, 1.8, 0.0), Vec3::new(0.95, 1.85, 1.7)),
+        PropKind::DoorFrame => (Vec3::new(0.0, 1.3, 0.0), Vec3::new(0.92, 1.35, 0.32)),
+        PropKind::ServerRack => (Vec3::new(0.0, 1.225, 0.0), Vec3::new(0.62, 1.28, 0.55)),
+        PropKind::Terminal => (Vec3::new(0.0, 0.82, 0.0), Vec3::new(0.52, 0.85, 0.45)),
+        PropKind::PlantPot => (Vec3::new(0.0, 0.55, 0.0), Vec3::new(0.48, 0.60, 0.48)),
+        PropKind::Plaque | PropKind::Graffiti => (Vec3::ZERO, Vec3::new(0.92, 0.55, 0.28)),
+        PropKind::ExitSign => (Vec3::ZERO, Vec3::new(0.60, 0.30, 0.25)),
+        PropKind::WallClock => (Vec3::ZERO, Vec3::new(0.54, 0.54, 0.25)),
+        PropKind::CeilingLight => (Vec3::ZERO, Vec3::new(1.2, 0.22, 0.45)),
     };
 
     let mut holder = parent.spawn((
@@ -1116,7 +1505,8 @@ fn spawn_prop_geometry(
             anomaly: prop.anomaly,
             sign_text: prop.text.clone(),
             flaw_hint: prop.flaw_hint.clone(),
-            half_extents: half_extents * prop.scale,
+            center_offset,
+            half_extents,
             is_bedroom_sixth_flaw: false,
         },
     ));
@@ -1138,255 +1528,260 @@ fn spawn_prop_geometry(
         });
     }
 
+    let metal = pick_mat(&assets.metal_mat);
+
     holder.with_children(|p| match prop.kind {
         PropKind::Pillar => {
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.78, 3.85, 0.78))),
-                MeshMaterial3d(base_mat.clone()),
-                Transform::from_xyz(0.0, 1.925, 0.0),
+                Mesh3d(assets.meshes.pillar.clone()),
+                MeshMaterial3d(structural_mat.clone()),
+                Transform::from_xyz(0.0, WALL_HEIGHT * 0.5, 0.0),
             ));
-            if prop.anomaly == AnomalyKind::InvertedShadow {
+            if prop.anomaly == AnomalyKind::InvertedShadow && !is_weaving {
                 let dir_to_light = Vec2::new(-pos.x, -pos.z).normalize_or(Vec2::X);
                 let yaw = dir_to_light.x.atan2(dir_to_light.y);
                 p.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(0.7, 0.02, 2.4))),
+                    Mesh3d(assets.meshes.inverted_shadow.clone()),
                     MeshMaterial3d(assets.shadow_mat.clone()),
-                    Transform::from_xyz(dir_to_light.x * 1.3, 0.02, dir_to_light.y * 1.3)
+                    // 3cm off floor -> ZERO Z-fighting!
+                    Transform::from_xyz(dir_to_light.x * 1.3, 0.03, dir_to_light.y * 1.3)
                         .with_rotation(Quat::from_rotation_y(yaw)),
                 ));
             }
         }
         PropKind::Chair => {
+            // Exact flush non-overlapping joints: legs [0..0.44], seat [0.44..0.52], back [0.52..1.08]
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.62, 0.08, 0.62))),
+                Mesh3d(assets.meshes.chair_seat.clone()),
                 MeshMaterial3d(base_mat.clone()),
                 Transform::from_xyz(0.0, 0.48, 0.0),
             ));
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.62, 0.62, 0.08))),
+                Mesh3d(assets.meshes.chair_back.clone()),
                 MeshMaterial3d(base_mat.clone()),
                 Transform::from_xyz(0.0, 0.80, -0.27),
             ));
             for (lx, lz) in [(-0.26, -0.26), (0.26, -0.26), (-0.26, 0.26), (0.26, 0.26)] {
                 p.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(0.07, 0.48, 0.07))),
-                    MeshMaterial3d(assets.metal_mat.clone()),
-                    Transform::from_xyz(lx, 0.24, lz),
+                    Mesh3d(assets.meshes.chair_leg.clone()),
+                    MeshMaterial3d(metal.clone()),
+                    Transform::from_xyz(lx, 0.22, lz),
                 ));
             }
         }
         PropKind::Desk => {
+            // Flush non-overlapping joints: legs [0..0.715], top [0.715..0.805]
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(1.45, 0.09, 0.78))),
+                Mesh3d(assets.meshes.desk_top.clone()),
                 MeshMaterial3d(base_mat.clone()),
                 Transform::from_xyz(0.0, 0.76, 0.0),
             ));
             for (lx, lz) in [(-0.64, -0.32), (0.64, -0.32), (-0.64, 0.32), (0.64, 0.32)] {
                 p.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(0.08, 0.76, 0.08))),
-                    MeshMaterial3d(assets.metal_mat.clone()),
-                    Transform::from_xyz(lx, 0.38, lz),
+                    Mesh3d(assets.meshes.desk_leg.clone()),
+                    MeshMaterial3d(metal.clone()),
+                    Transform::from_xyz(lx, 0.3575, lz),
                 ));
             }
         }
         PropKind::PoolLadder => {
             for lx in [-0.28, 0.28] {
                 p.spawn((
-                    Mesh3d(meshes.add(Cylinder::new(0.035, 2.2))),
-                    MeshMaterial3d(assets.metal_mat.clone()),
+                    Mesh3d(assets.meshes.ladder_rail.clone()),
+                    MeshMaterial3d(metal.clone()),
                     Transform::from_xyz(lx, 1.1, 0.0),
                 ));
             }
             for step in 0..5 {
                 let y = 0.35 + step as f32 * 0.36;
                 p.spawn((
-                    Mesh3d(meshes.add(Cylinder::new(0.025, 0.56))),
-                    MeshMaterial3d(assets.metal_mat.clone()),
+                    Mesh3d(assets.meshes.ladder_rung.clone()),
+                    MeshMaterial3d(metal.clone()),
                     Transform::from_xyz(0.0, y, 0.0)
                         .with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
                 ));
             }
         }
         PropKind::Staircase => {
-            for step in 0..9 {
+            for (step, step_mesh) in assets.meshes.stair_steps.iter().enumerate() {
                 let h = 0.40 * (step as f32 + 1.0);
-                let z = -1.4 + step as f32 * 0.34;
+                let z = -1.4 + step as f32 * 0.342;
                 p.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(1.5, h, 0.34))),
-                    MeshMaterial3d(base_mat.clone()),
+                    Mesh3d(step_mesh.clone()),
+                    MeshMaterial3d(structural_mat.clone()),
                     Transform::from_xyz(0.0, h * 0.5, z),
                 ));
             }
         }
         PropKind::WallClock => {
-            let face_mat = materials.add(StandardMaterial {
-                base_color: Color::srgb(0.95, 0.96, 0.94),
-                emissive: clue_emissive,
-                ..default()
-            });
+            let face_mat = if is_weaving {
+                assets.weaving_mat.clone()
+            } else if has_clue {
+                assets.clock_face_clue_mat.clone()
+            } else {
+                assets.clock_face_mat.clone()
+            };
             p.spawn((
-                Mesh3d(meshes.add(Cylinder::new(0.45, 0.08))),
+                Mesh3d(assets.meshes.clock_face.clone()),
                 MeshMaterial3d(face_mat),
                 Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)),
             ));
             let speed = if prop.anomaly == AnomalyKind::BackwardsClock {
                 2.5
             } else {
-                -0.45
+                -0.55
             };
+            // Asymmetric off-center hour & minute hands so CW vs CCW rotation is crystal-clear!
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.05, 0.34, 0.03))),
-                MeshMaterial3d(assets.exit_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.06),
+                Transform::from_xyz(0.0, 0.0, 0.042),
+                Visibility::default(),
+                BackwardsClockHand {
+                    speed: speed * 0.16,
+                },
+            ))
+            .with_children(|pivot| {
+                pivot.spawn((
+                    Mesh3d(assets.meshes.clock_hour_hand.clone()),
+                    MeshMaterial3d(pick_mat(&assets.dark_hand_mat)),
+                    Transform::from_xyz(0.0, 0.095, 0.0),
+                ));
+            });
+            p.spawn((
+                Transform::from_xyz(0.0, 0.0, 0.064),
+                Visibility::default(),
                 BackwardsClockHand { speed },
-            ));
+            ))
+            .with_children(|pivot| {
+                pivot.spawn((
+                    Mesh3d(assets.meshes.clock_min_hand.clone()),
+                    MeshMaterial3d(pick_mat(&assets.exit_mat)),
+                    Transform::from_xyz(0.0, 0.15, 0.0),
+                ));
+            });
         }
         PropKind::Plaque => {
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(1.55, 0.65, 0.07))),
-                MeshMaterial3d(assets.plaque_mat.clone()),
+                Mesh3d(assets.meshes.plaque_body.clone()),
+                MeshMaterial3d(pick_mat(&assets.plaque_mat)),
+            ));
+            // Accent bars placed strictly in front of body front face (z=0.025) -> ZERO Z-fighting!
+            p.spawn((
+                Mesh3d(assets.meshes.plaque_bar1.clone()),
+                MeshMaterial3d(pick_mat(&assets.light_panel_mat)),
+                Transform::from_xyz(0.0, 0.16, 0.036),
             ));
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(1.42, 0.08, 0.09))),
-                MeshMaterial3d(assets.light_panel_mat.clone()),
-                Transform::from_xyz(0.0, 0.16, 0.02),
-            ));
-            p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(1.15, 0.06, 0.09))),
-                MeshMaterial3d(assets.metal_mat.clone()),
-                Transform::from_xyz(-0.1, -0.06, 0.02),
+                Mesh3d(assets.meshes.plaque_bar2.clone()),
+                MeshMaterial3d(metal.clone()),
+                Transform::from_xyz(-0.1, -0.06, 0.036),
             ));
         }
         PropKind::ExitSign => {
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.95, 0.34, 0.10))),
-                MeshMaterial3d(assets.exit_mat.clone()),
+                Mesh3d(assets.meshes.exit_sign.clone()),
+                MeshMaterial3d(pick_mat(&assets.exit_mat)),
             ));
         }
         PropKind::DoorFrame => {
+            // Exact flush non-overlapping corners: posts [0..2.41], lintel [2.41..2.59]
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.16, 2.5, 0.22))),
+                Mesh3d(assets.meshes.door_post.clone()),
                 MeshMaterial3d(base_mat.clone()),
-                Transform::from_xyz(-0.68, 1.25, 0.0),
+                Transform::from_xyz(-0.68, 1.205, 0.0),
             ));
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.16, 2.5, 0.22))),
+                Mesh3d(assets.meshes.door_post.clone()),
                 MeshMaterial3d(base_mat.clone()),
-                Transform::from_xyz(0.68, 1.25, 0.0),
+                Transform::from_xyz(0.68, 1.205, 0.0),
             ));
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(1.52, 0.18, 0.22))),
+                Mesh3d(assets.meshes.door_lintel.clone()),
                 MeshMaterial3d(base_mat.clone()),
-                Transform::from_xyz(0.0, 2.5, 0.0),
+                Transform::from_xyz(0.0, 2.50, 0.0),
             ));
         }
         PropKind::CeilingLight => {
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(2.2, 0.08, 0.55))),
-                MeshMaterial3d(assets.light_panel_mat.clone()),
+                Mesh3d(assets.meshes.ceiling_light.clone()),
+                MeshMaterial3d(pick_mat(&assets.light_panel_mat)),
             ));
         }
         PropKind::PlantPot => {
             p.spawn((
-                Mesh3d(meshes.add(Cylinder::new(0.32, 0.48))),
+                Mesh3d(assets.meshes.pot_base.clone()),
                 MeshMaterial3d(base_mat.clone()),
                 Transform::from_xyz(0.0, 0.24, 0.0),
             ));
             p.spawn((
-                Mesh3d(meshes.add(Sphere::new(0.36))),
-                MeshMaterial3d(assets.plant_mat.clone()),
+                Mesh3d(assets.meshes.pot_foliage.clone()),
+                MeshMaterial3d(pick_mat(&assets.plant_mat)),
                 Transform::from_xyz(0.0, 0.72, 0.0),
             ));
         }
         PropKind::Terminal => {
-            // SOMNA-LABS pedestal + glowing CRT diagnostic screen
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.75, 1.05, 0.55))),
-                MeshMaterial3d(assets.plaque_mat.clone()),
+                Mesh3d(assets.meshes.terminal_base.clone()),
+                MeshMaterial3d(pick_mat(&assets.plaque_mat)),
                 Transform::from_xyz(0.0, 0.525, 0.0),
             ));
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.62, 0.44, 0.08))),
-                MeshMaterial3d(assets.terminal_screen_mat.clone()),
-                Transform::from_xyz(0.0, 1.32, 0.06).with_rotation(Quat::from_rotation_x(-0.22)),
+                Mesh3d(assets.meshes.terminal_screen.clone()),
+                MeshMaterial3d(pick_mat(&assets.terminal_screen_mat)),
+                Transform::from_xyz(0.0, 1.32, 0.08).with_rotation(Quat::from_rotation_x(-0.22)),
             ));
         }
         PropKind::Graffiti => {
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(1.65, 0.92, 0.04))),
-                MeshMaterial3d(assets.graffiti_mat.clone()),
+                Mesh3d(assets.meshes.graffiti_panel.clone()),
+                MeshMaterial3d(pick_mat(&assets.graffiti_mat)),
             ));
         }
         PropKind::ServerRack => {
             p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.95, 2.45, 0.85))),
-                MeshMaterial3d(assets.server_rack_mat.clone()),
+                Mesh3d(assets.meshes.server_rack.clone()),
+                MeshMaterial3d(pick_mat(&assets.server_rack_mat)),
                 Transform::from_xyz(0.0, 1.225, 0.0),
             ));
         }
     });
 }
 
-/// Animate weaving chunks, pool water caustics, breathing Non-Euclidean rooms, floating props,
-/// backwards clocks, and awakening collapse.
+/// Animate weaving chunks, pool water caustics, breathing interior ceilings, floating props,
+/// backwards clocks, per-chunk light culling (<= 9 active PointLights), and full Awakening collapse.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn animate_dream_world(
     time: Res<Time>,
     state: Res<State<GameState>>,
     mut session: ResMut<GameSession>,
-    mut weaving_q: Query<(&WeavingVisual, &mut Transform), Without<PendingVoidBeacon>>,
-    mut beacons_q: Query<
-        (&PendingVoidBeacon, &mut Transform),
-        (Without<WeavingVisual>, Without<FloatingAnomaly>),
-    >,
-    mut float_q: Query<
-        (&FloatingAnomaly, &mut Transform),
-        (Without<WeavingVisual>, Without<PendingVoidBeacon>),
-    >,
-    mut clock_q: Query<
-        (&BackwardsClockHand, &mut Transform),
-        (
-            Without<WeavingVisual>,
-            Without<PendingVoidBeacon>,
-            Without<FloatingAnomaly>,
-        ),
-    >,
-    mut water_q: Query<
-        (&PoolWaterSurface, &mut Transform),
-        (
-            Without<WeavingVisual>,
-            Without<PendingVoidBeacon>,
-            Without<FloatingAnomaly>,
-            Without<BackwardsClockHand>,
-        ),
-    >,
-    mut breath_q: Query<
-        (&BreathingRoom, &mut Transform),
-        (
-            Without<WeavingVisual>,
-            Without<PendingVoidBeacon>,
-            Without<FloatingAnomaly>,
-            Without<BackwardsClockHand>,
-            Without<PoolWaterSurface>,
-        ),
-    >,
-    mut chunk_roots_q: Query<
-        (&ChunkRoot, &mut Transform),
-        (
-            Without<WeavingVisual>,
-            Without<PendingVoidBeacon>,
-            Without<FloatingAnomaly>,
-            Without<BackwardsClockHand>,
-            Without<PoolWaterSurface>,
-            Without<BreathingRoom>,
-        ),
-    >,
+    mut lights_q: Query<(&ChunkLight, &mut Visibility)>,
+    mut transforms: ParamSet<(
+        Query<(&WeavingVisual, &mut Transform)>,
+        Query<(&PendingVoidBeacon, &mut Transform)>,
+        Query<(&FloatingAnomaly, &mut Transform)>,
+        Query<(&BackwardsClockHand, &mut Transform)>,
+        Query<(&PoolWaterSurface, &mut Transform)>,
+        Query<(&BreathingInterior, &mut Transform)>,
+        Query<(&ChunkRoot, &mut Transform)>,
+    )>,
 ) {
     let t = time.elapsed_secs();
     let dt = time.delta_secs();
+    let center = session.current_chunk;
+
+    // Keep at most 9 nearby chunk lights enabled to eliminate mobile GPU light-cluster popping!
+    for (cl, mut vis) in &mut lights_q {
+        let desired = if cl.coord.chebyshev_distance(center) <= CHUNK_LIGHT_RADIUS {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *vis != desired {
+            *vis = desired;
+        }
+    }
 
     let mut newly_settled = Vec::new();
-    for (weave, mut tf) in &mut weaving_q {
+    for (weave, mut tf) in &mut transforms.p0() {
         if let Some(chunk) = session.director.chunks.get(&weave.coord) {
             match chunk.lifecycle {
                 ChunkLifecycle::Weaving { progress } => {
@@ -1406,33 +1801,32 @@ pub fn animate_dream_world(
         }
     }
 
-    for (beacon, mut tf) in &mut beacons_q {
+    for (beacon, mut tf) in &mut transforms.p1() {
         tf.translation.y = beacon.base_y + (t * 2.8 + beacon.phase).sin() * 0.18;
     }
 
-    for (floating, mut tf) in &mut float_q {
+    for (floating, mut tf) in &mut transforms.p2() {
         tf.translation.y = floating.base_y + (t * 1.9 + floating.phase).sin() * 0.22;
         tf.rotate_y(dt * 0.35);
     }
 
-    for (hand, mut tf) in &mut clock_q {
+    for (hand, mut tf) in &mut transforms.p3() {
         tf.rotate_z(dt * hand.speed);
     }
 
-    for (water, mut tf) in &mut water_q {
+    for (water, mut tf) in &mut transforms.p4() {
         tf.translation.y = water.base_y + (t * 1.3 + water.phase).sin() * 0.025;
     }
 
-    for (room, mut tf) in &mut breath_q {
-        let wave = (t * 0.95 + room.phase).sin();
-        tf.scale.y = 1.0 + wave * 0.07;
-        tf.scale.z = 1.0 - wave * 0.04;
+    for (interior, mut tf) in &mut transforms.p5() {
+        let wave = (t * 0.95 + interior.phase).sin();
+        tf.translation.y = interior.base_y + wave * 0.14;
     }
 
     if *state.get() == GameState::Awakening {
         let peel = (session.awakening_timer * 0.55).clamp(0.0, 0.92);
         let is_breach = session.progress.ending == Some(EndingKind::VoidBreach);
-        for (root, mut tf) in &mut chunk_roots_q {
+        for (root, mut tf) in &mut transforms.p6() {
             if is_breach {
                 tf.translation.y -= dt * 3.2;
                 tf.rotate_z(dt * 0.18);

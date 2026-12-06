@@ -190,13 +190,12 @@ pub struct NarrativeState {
     pub rebuttal_count: u32,
     pub history: Vec<(String, String)>,
     pub last_player_message: String,
-    pub admin_message_input: String,
     pub archive_note_input: String,
     pub stamina_taunt_cooldown: f32,
 }
 
 impl NarrativeState {
-    pub fn new(subject_number: u32, lang: Language) -> Self {
+    pub fn new(subject_number: u32, lang: Language, archive: &SubjectArchive) -> Self {
         let mut s = Self {
             subject_number,
             act: 0,
@@ -207,11 +206,30 @@ impl NarrativeState {
             rebuttal_count: 0,
             history: Vec::new(),
             last_player_message: String::new(),
-            admin_message_input: String::new(),
             archive_note_input: String::new(),
             stamina_taunt_cooldown: 8.0,
         };
-        let intro = act_opening_line(0, subject_number, lang);
+        let intro = if let Some(override_entry) = archive
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.outcome == "ADMIN_OVERRIDE")
+        {
+            let msg = match lang {
+                Language::Chinese => &override_entry.note_zh,
+                Language::English => &override_entry.note_en,
+            };
+            match lang {
+                Language::Chinese => format!(
+                    "[前任管理员覆盖日志] 「{msg}」 —— A.R.I.A. 已重启校准协议，受试者 #{subject_number:03}，请忽略该残余信号。"
+                ),
+                Language::English => format!(
+                    "[PRIOR ADMIN OVERRIDE] \"{msg}\" — A.R.I.A. restored calibration for Subject #{subject_number:03}. Please disregard residual root chatter."
+                ),
+            }
+        } else {
+            act_opening_line(0, subject_number, lang)
+        };
         s.push_broadcast(intro, 9.5);
         s
     }
@@ -571,7 +589,8 @@ mod tests {
 
     #[test]
     fn instability_threshold_unlocks_facility_takeover() {
-        let mut st = NarrativeState::new(42, Language::English);
+        let arch = SubjectArchive::default();
+        let mut st = NarrativeState::new(42, Language::English, &arch);
         assert_eq!(st.resolve_five_flaw_ending(), EndingKind::TrueAwakening);
         st.add_instability(85.0);
         assert_eq!(st.mood, OverseerMood::Overridden);
@@ -590,8 +609,18 @@ mod tests {
     }
 
     #[test]
+    fn admin_override_note_echoes_into_next_run_opening_broadcast() {
+        let mut archive = SubjectArchive::default();
+        archive.record_subject(42, "Trust the clock".to_string(), "ADMIN_OVERRIDE");
+        let st = NarrativeState::new(43, Language::English, &archive);
+        assert!(st.current_broadcast.contains("Trust the clock"));
+        assert!(st.current_broadcast.contains("ADMIN OVERRIDE"));
+    }
+
+    #[test]
     fn sharp_rebuttal_increases_overseer_instability() {
-        let st = NarrativeState::new(42, Language::Chinese);
+        let arch = SubjectArchive::default();
+        let st = NarrativeState::new(42, Language::Chinese, &arch);
         let reply =
             evaluate_talkback_offline(&st, "别骗了，#041 是不是我的备份？", Language::Chinese);
         assert!(reply.instability_delta >= 15.0);

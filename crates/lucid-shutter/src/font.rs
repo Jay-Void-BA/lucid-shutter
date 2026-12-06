@@ -19,55 +19,59 @@ impl UiFont {
     }
 }
 
-pub fn setup_ui_font(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
-    if let Some((path, font)) = load_os_system_sans_font() {
-        log_event(
-            LogLevel::Info,
-            "font",
-            format!("loaded native OS system font: {path}"),
-        );
-        let handle = fonts.add(font);
-        commands.insert_resource(UiFont(handle));
-        return;
-    }
-
-    #[cfg(has_embedded_cjk_font)]
-    let handle = {
-        let bytes = include_bytes!("../assets/fonts/cjk_sans.otf");
-        match Font::try_from_bytes(bytes.to_vec()) {
-            Ok(font) => {
-                log_event(
-                    LogLevel::Info,
-                    "font",
-                    format!(
-                        "loaded fallback Noto Sans SC sans-serif system font ({} bytes)",
-                        bytes.len()
-                    ),
-                );
-                fonts.add(font)
-            }
-            Err(err) => {
-                log_event(
-                    LogLevel::Warn,
-                    "font",
-                    format!("failed to parse fallback sans font: {err:?}; using Bevy default"),
-                );
-                Handle::default()
-            }
+impl FromWorld for UiFont {
+    fn from_world(world: &mut World) -> Self {
+        let mut fonts = world.resource_mut::<Assets<Font>>();
+        if let Some((path, font)) = load_os_system_sans_font() {
+            log_event(
+                LogLevel::Info,
+                "font",
+                format!("loaded native OS system font: {path}"),
+            );
+            let handle = fonts.add(font);
+            return UiFont(handle);
         }
-    };
 
-    #[cfg(not(has_embedded_cjk_font))]
-    let handle = {
-        log_event(
-            LogLevel::Info,
-            "font",
-            "no OS CJK system font or fallback detected; using built-in Bevy font",
-        );
-        Handle::default()
-    };
+        #[cfg(has_embedded_cjk_font)]
+        let handle = {
+            let bytes = include_bytes!("../assets/fonts/cjk_sans.otf");
+            match Font::try_from_bytes(bytes.to_vec()) {
+                Ok(font) => {
+                    log_event(
+                        LogLevel::Info,
+                        "font",
+                        format!(
+                            "loaded fallback Noto Sans SC sans-serif system font ({} bytes)",
+                            bytes.len()
+                        ),
+                    );
+                    fonts.add(font)
+                }
+                Err(err) => {
+                    log_event(
+                        LogLevel::Warn,
+                        "font",
+                        format!(
+                            "failed to parse fallback sans font: {err:?}; using Bevy default"
+                        ),
+                    );
+                    Handle::default()
+                }
+            }
+        };
 
-    commands.insert_resource(UiFont(handle));
+        #[cfg(not(has_embedded_cjk_font))]
+        let handle = {
+            log_event(
+                LogLevel::Info,
+                "font",
+                "no OS CJK system font or fallback detected; using built-in Bevy font",
+            );
+            Handle::default()
+        };
+
+        UiFont(handle)
+    }
 }
 
 fn load_os_system_sans_font() -> Option<(String, Font)> {
@@ -102,13 +106,15 @@ fn load_os_system_sans_font() -> Option<(String, Font)> {
         }
         #[cfg(target_os = "android")]
         {
+            // Prefer Simplified Chinese single-face sans fonts over NotoSansCJK-Regular.ttc
+            // (whose TTC index 0 is Japanese Kanji in ab_glyph).
             &[
-                "/system/fonts/NotoSansCJK-Regular.ttc",
+                "/system/fonts/NotoSansSC-Regular.otf",
+                "/system/fonts/NotoSansSC-Regular.ttf",
                 "/system/fonts/MiSans-Regular.ttf",
                 "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
                 "/system/fonts/OPPOSans-Regular.ttf",
                 "/system/fonts/vivoSansSC-Regular.ttf",
-                "/system/fonts/NotoSansSC-Regular.otf",
                 "/system/fonts/DroidSansFallback.ttf",
             ]
         }
@@ -174,9 +180,9 @@ fn scan_android_system_cjk_sans(dir: &Path) -> Option<(String, Font)> {
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
-        let is_font = matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc"));
-        let is_cjk_sans = lower.contains("cjk")
-            || lower.contains("sc")
+        // Skip .ttc collections (Japanese index 0); fall back to embedded Noto Sans SC instead.
+        let is_single_font = matches!(ext.as_deref(), Some("ttf" | "otf"));
+        let is_sc_sans = lower.contains("sc")
             || lower.contains("misans")
             || lower.contains("harmony")
             || lower.contains("opposans")
@@ -187,7 +193,7 @@ fn scan_android_system_cjk_sans(dir: &Path) -> Option<(String, Font)> {
             || lower.contains("song")
             || lower.contains("mono")
             || lower.contains("emoji");
-        if is_font && is_cjk_sans && !is_excluded {
+        if is_single_font && is_sc_sans && !is_excluded {
             if let Some(font) = try_read_font(&path) {
                 return Some((path.display().to_string(), font));
             }

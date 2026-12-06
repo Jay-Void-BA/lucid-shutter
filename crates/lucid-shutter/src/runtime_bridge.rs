@@ -1,8 +1,13 @@
+use std::io::Cursor;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use bevy::prelude::*;
 use crossbeam_channel::{unbounded, Receiver, Sender};
+use image::ImageFormat;
+use tokio::task::JoinHandle;
 use dream_core::ai::prompts::AiVerdict;
 use dream_core::ai::AiService;
 use dream_core::auth::device_flow::{poll_device_token, start_device_flow};
@@ -23,18 +28,26 @@ use dream_core::Difficulty;
 /// Messages returned asynchronously from the background Tokio runtime to Bevy ECS.
 pub enum AsyncEvent {
     ChunkReady {
+        run_id: u64,
         coord: ChunkCoord,
         blueprint: ChunkBlueprint,
     },
     ChunkFailed {
+        run_id: u64,
         coord: ChunkCoord,
         reason: String,
     },
+    ScreenshotEncoded {
+        run_id: u64,
+        png_base64: Option<String>,
+    },
     JudgeVerdict {
+        run_id: u64,
         snapshot: CaptureTargetSnapshot,
         verdict: Result<AiVerdict, String>,
     },
     OverseerBroadcast {
+        run_id: u64,
         reply: OverseerReply,
         from_talkback: bool,
     },
@@ -57,6 +70,7 @@ pub struct RuntimeBridge {
     tx: Sender<AsyncEvent>,
     rx: Receiver<AsyncEvent>,
     active_pkce: Mutex<Option<PkceSession>>,
+    oauth_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl RuntimeBridge {
@@ -74,6 +88,16 @@ impl RuntimeBridge {
             tx,
             rx,
             active_pkce: Mutex::new(None),
+            oauth_task: Mutex::new(None),
+        }
+    }
+
+    fn replace_oauth_task(&self, handle: JoinHandle<()>) {
+        if let Ok(mut guard) = self.oauth_task.lock() {
+            if let Some(prev) = guard.take() {
+                prev.abort();
+            }
+            *guard = Some(handle);
         }
     }
 
@@ -85,9 +109,31 @@ impl RuntimeBridge {
         events
     }
 
+    /// Downscale & PNG-encode a captured Bevy `Image` on a background blocking thread so the render
+    /// thread never hitches on mobile or desktop (and handles BGRA/RGBA format conversion safely).
+    pub fn spawn_screenshot_encode(&self, run_id: u64, img: Image) {
+        let tx = self.tx.clone();
+        self.runtime.spawn_blocking(move || {
+            let encoded = (|| -> Option<String> {
+                let dyn_img = img.try_into_dynamic().ok()?;
+                let resized = dyn_img.thumbnail(512, 512);
+                let mut png_bytes = Vec::new();
+                resized
+                    .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+                    .ok()?;
+                Some(BASE64_STD.encode(png_bytes))
+            })();
+            let _ = tx.send(AsyncEvent::ScreenshotEncoded {
+                run_id,
+                png_base64: encoded,
+            });
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_chunk_generation(
         &self,
+        run_id: u64,
         cfg: PlayerAiConfig,
         coord: ChunkCoord,
         neighbors: String,
@@ -106,10 +152,15 @@ impl RuntimeBridge {
                     .await
                 {
                     Ok(blueprint) => {
-                        let _ = tx.send(AsyncEvent::ChunkReady { coord, blueprint });
+                        let _ = tx.send(AsyncEvent::ChunkReady {
+                            run_id,
+                            coord,
+                            blueprint,
+                        });
                     }
                     Err(err) => {
                         let _ = tx.send(AsyncEvent::ChunkFailed {
+                            run_id,
                             coord,
                             reason: err.to_string(),
                         });
@@ -124,12 +175,21 @@ impl RuntimeBridge {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 let blueprint =
                     generate_procedural_chunk(coord, seed, difficulty, act, cfg.language, &archive);
-                let _ = tx.send(AsyncEvent::ChunkReady { coord, blueprint });
+                let _ = tx.send(AsyncEvent::ChunkReady {
+                    run_id,
+                    coord,
+                    blueprint,
+                });
             }
         });
     }
 
-    pub fn spawn_ai_judge(&self, cfg: PlayerAiConfig, snapshot: CaptureTargetSnapshot) {
+    pub fn spawn_ai_judge(
+        &self,
+        run_id: u64,
+        cfg: PlayerAiConfig,
+        snapshot: CaptureTargetSnapshot,
+    ) {
         let tx = self.tx.clone();
         let ai = self.ai.clone();
         self.runtime.spawn(async move {
@@ -137,13 +197,19 @@ impl RuntimeBridge {
                 .judge_capture(&cfg, &snapshot)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(AsyncEvent::JudgeVerdict { snapshot, verdict });
+            let _ = tx.send(AsyncEvent::JudgeVerdict {
+                run_id,
+                snapshot,
+                verdict,
+            });
         });
     }
 
     /// Ask A.R.I.A. to react dynamically to a newly proven flaw (external AI or offline persona).
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_overseer_flaw_reaction(
         &self,
+        run_id: u64,
         cfg: PlayerAiConfig,
         subject_number: u32,
         act: u8,
@@ -181,6 +247,7 @@ impl RuntimeBridge {
                 offline_flaw_reaction(act, category, subject_number, lang)
             };
             let _ = tx.send(AsyncEvent::OverseerBroadcast {
+                run_id,
                 reply,
                 from_talkback: false,
             });
@@ -190,6 +257,7 @@ impl RuntimeBridge {
     /// Send a player intercom talk-back message to A.R.I.A. (external AI or offline heuristic).
     pub fn spawn_overseer_talkback(
         &self,
+        run_id: u64,
         cfg: PlayerAiConfig,
         narrative: NarrativeState,
         heart_rate_bpm: f32,
@@ -228,6 +296,7 @@ impl RuntimeBridge {
                 evaluate_talkback_offline(&narrative, &player_message, lang)
             };
             let _ = tx.send(AsyncEvent::OverseerBroadcast {
+                run_id,
                 reply,
                 from_talkback: true,
             });
@@ -241,7 +310,7 @@ impl RuntimeBridge {
         if oauth_cfg.preset == OAuthPreset::GitHubDeviceFlow
             || !oauth_cfg.device_code_url.trim().is_empty()
         {
-            self.runtime.spawn(async move {
+            let handle = self.runtime.spawn(async move {
                 let _ = tx.send(AsyncEvent::OAuthStatus(
                     "Requesting OAuth Device Authorization code...".to_string(),
                 ));
@@ -283,6 +352,7 @@ impl RuntimeBridge {
                     }
                 }
             });
+            self.replace_oauth_task(handle);
             return;
         }
 
@@ -316,7 +386,7 @@ impl RuntimeBridge {
             )));
         }
 
-        self.runtime.spawn(async move {
+        let handle = self.runtime.spawn(async move {
             let expected_state = if oauth_cfg.preset == OAuthPreset::OpenRouterPkce {
                 None
             } else {
@@ -358,6 +428,7 @@ impl RuntimeBridge {
                 }
             }
         });
+        self.replace_oauth_task(handle);
     }
 
     pub fn spawn_manual_pkce_exchange(&self, oauth_cfg: OAuthConfig, raw_input: String) {

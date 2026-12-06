@@ -34,6 +34,7 @@ pub struct DirectorTickOutput {
     pub chunks_to_generate: Vec<ChunkCoord>,
     pub mutated_chunks: Vec<(ChunkCoord, String)>,
     pub void_breach_triggered: bool,
+    pub in_pending_frontier: bool,
 }
 
 /// Orchestrates streaming AI chunk generation, doorway alignment, visible weaving phases,
@@ -96,23 +97,54 @@ impl DreamDirector {
     }
 
     /// Reconcile shared walls/doorways with already-generated adjacent chunks so players
-    /// NEVER walk through an open doorway straight into a solid wall on the neighbor chunk.
+    /// NEVER walk through an open doorway straight into a solid wall on the neighbor chunk,
+    /// while ensuring ungenerated edges remain open enough to avoid sealing dead-end pockets.
     fn reconcile_doors(&self, coord: ChunkCoord, bp: &mut ChunkBlueprint) {
+        let mut north_locked = false;
+        let mut south_locked = false;
+        let mut east_locked = false;
+        let mut west_locked = false;
+
         let north = ChunkCoord::new(coord.x, coord.z - 1);
         if let Some(nb) = self.chunks.get(&north).and_then(|c| c.blueprint.as_ref()) {
             bp.doors.north = nb.doors.south;
+            north_locked = true;
         }
         let south = ChunkCoord::new(coord.x, coord.z + 1);
         if let Some(nb) = self.chunks.get(&south).and_then(|c| c.blueprint.as_ref()) {
             bp.doors.south = nb.doors.north;
+            south_locked = true;
         }
         let east = ChunkCoord::new(coord.x + 1, coord.z);
         if let Some(nb) = self.chunks.get(&east).and_then(|c| c.blueprint.as_ref()) {
             bp.doors.east = nb.doors.west;
+            east_locked = true;
         }
         let west = ChunkCoord::new(coord.x - 1, coord.z);
         if let Some(nb) = self.chunks.get(&west).and_then(|c| c.blueprint.as_ref()) {
             bp.doors.west = nb.doors.east;
+            west_locked = true;
+        }
+
+        let open_count = |d: &crate::blueprint::DoorMask| {
+            [d.north, d.south, d.east, d.west]
+                .into_iter()
+                .filter(|&o| o)
+                .count()
+        };
+        if open_count(&bp.doors) < 2 {
+            if !north_locked && !bp.doors.north {
+                bp.doors.north = true;
+            }
+            if open_count(&bp.doors) < 2 && !south_locked && !bp.doors.south {
+                bp.doors.south = true;
+            }
+            if open_count(&bp.doors) < 2 && !east_locked && !bp.doors.east {
+                bp.doors.east = true;
+            }
+            if open_count(&bp.doors) < 2 && !west_locked && !bp.doors.west {
+                bp.doors.west = true;
+            }
         }
     }
 
@@ -248,13 +280,13 @@ impl DreamDirector {
             None => true,
             Some(c) => matches!(c.lifecycle, ChunkLifecycle::Pending),
         };
-        if in_void {
-            let rate = if is_sprinting { 1.45 } else { 0.85 };
-            self.void_breach_exposure_secs += dt * rate;
+        out.in_pending_frontier = in_void;
+        if in_void && is_sprinting {
+            self.void_breach_exposure_secs += dt;
             let threshold = match self.difficulty {
-                Difficulty::Lucid => 0.45,
-                Difficulty::Liminal => 0.70,
-                Difficulty::Abyss => 0.95,
+                Difficulty::Lucid => 0.85,
+                Difficulty::Liminal => 1.15,
+                Difficulty::Abyss => 1.45,
             };
             if self.void_breach_exposure_secs >= threshold {
                 out.void_breach_triggered = true;
@@ -267,6 +299,9 @@ impl DreamDirector {
                     ),
                 );
             }
+        } else if in_void {
+            // Walking slowly into a slow-AI Pending chunk waits peacefully instead of killing the run!
+            self.void_breach_exposure_secs = (self.void_breach_exposure_secs - dt * 0.5).max(0.0);
         } else {
             self.void_breach_exposure_secs = (self.void_breach_exposure_secs - dt * 1.5).max(0.0);
         }
@@ -390,7 +425,7 @@ mod tests {
             SubjectArchive::default(),
         );
         let mut breached = false;
-        for _ in 0..10 {
+        for _ in 0..16 {
             let out = director.tick(0.1, [0.0, -36.0], [0.0, -1.0], true);
             if out.void_breach_triggered {
                 breached = true;
@@ -398,6 +433,73 @@ mod tests {
             }
         }
         assert!(breached);
+    }
+
+    #[test]
+    fn walking_into_pending_chunk_does_not_trigger_void_breach() {
+        let mut director = DreamDirector::new(
+            99,
+            Difficulty::Lucid,
+            Language::Chinese,
+            SubjectArchive::default(),
+        );
+        for _ in 0..30 {
+            let out = director.tick(0.1, [0.0, -36.0], [0.0, -1.0], false);
+            assert!(!out.void_breach_triggered);
+            assert!(out.in_pending_frontier);
+        }
+    }
+
+    #[test]
+    fn reconcile_doors_keeps_ungenerated_sides_open_to_avoid_dead_ends() {
+        let arch = SubjectArchive::default();
+        let mut director =
+            DreamDirector::new(12, Difficulty::Liminal, Language::English, arch.clone());
+        let west_nb = ChunkCoord::new(1, 0);
+        let mut west_bp =
+            generate_procedural_chunk(west_nb, 12, Difficulty::Liminal, 0, Language::English, &arch);
+        west_bp.doors.east = false;
+        director.chunks.insert(
+            west_nb,
+            ManagedChunk {
+                coord: west_nb,
+                lifecycle: ChunkLifecycle::Settled,
+                blueprint: Some(west_bp),
+                mutated_count: 0,
+                last_mutation_note: None,
+                dirty_render: false,
+                requested_at_secs: 0.0,
+                loop_triggered: false,
+            },
+        );
+        let target = ChunkCoord::new(2, 0);
+        director.chunks.insert(
+            target,
+            ManagedChunk {
+                coord: target,
+                lifecycle: ChunkLifecycle::Pending,
+                blueprint: None,
+                mutated_count: 0,
+                last_mutation_note: None,
+                dirty_render: true,
+                requested_at_secs: 0.0,
+                loop_triggered: false,
+            },
+        );
+        let mut bp =
+            generate_procedural_chunk(target, 12, Difficulty::Liminal, 0, Language::English, &arch);
+        bp.doors.north = false;
+        bp.doors.south = false;
+        bp.doors.east = false;
+        bp.doors.west = true;
+        director.complete_chunk_generation(target, bp);
+        let doors = director.chunks[&target].blueprint.as_ref().unwrap().doors;
+        assert!(!doors.west);
+        let open = [doors.north, doors.south, doors.east, doors.west]
+            .into_iter()
+            .filter(|&o| o)
+            .count();
+        assert!(open >= 2);
     }
 
     #[test]

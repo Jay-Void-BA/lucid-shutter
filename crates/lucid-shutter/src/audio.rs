@@ -14,41 +14,55 @@ pub struct ProceduralSfx {
     pub intercom: Handle<AudioSource>,
     pub spatial_fold: Handle<AudioSource>,
     pub heartbeat_timer: f32,
+    pub intercom_cooldown: f32,
 }
 
-pub fn setup_procedural_sfx(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>) {
-    let shutter = sources.add(AudioSource {
-        bytes: Arc::from(build_shutter_wav()),
-    });
-    let confirm = sources.add(AudioSource {
-        bytes: Arc::from(build_confirm_wav()),
-    });
-    let backlash = sources.add(AudioSource {
-        bytes: Arc::from(build_backlash_wav()),
-    });
-    let heartbeat = sources.add(AudioSource {
-        bytes: Arc::from(build_heartbeat_wav()),
-    });
-    let awaken = sources.add(AudioSource {
-        bytes: Arc::from(build_awaken_wav()),
-    });
-    let intercom = sources.add(AudioSource {
-        bytes: Arc::from(build_intercom_wav()),
-    });
-    let spatial_fold = sources.add(AudioSource {
-        bytes: Arc::from(build_spatial_fold_wav()),
-    });
+impl FromWorld for ProceduralSfx {
+    fn from_world(world: &mut World) -> Self {
+        let mut sources = world.resource_mut::<Assets<AudioSource>>();
+        let shutter = sources.add(AudioSource {
+            bytes: Arc::from(build_shutter_wav()),
+        });
+        let confirm = sources.add(AudioSource {
+            bytes: Arc::from(build_confirm_wav()),
+        });
+        let backlash = sources.add(AudioSource {
+            bytes: Arc::from(build_backlash_wav()),
+        });
+        let heartbeat = sources.add(AudioSource {
+            bytes: Arc::from(build_heartbeat_wav()),
+        });
+        let awaken = sources.add(AudioSource {
+            bytes: Arc::from(build_awaken_wav()),
+        });
+        let intercom = sources.add(AudioSource {
+            bytes: Arc::from(build_intercom_wav()),
+        });
+        let spatial_fold = sources.add(AudioSource {
+            bytes: Arc::from(build_spatial_fold_wav()),
+        });
 
-    commands.insert_resource(ProceduralSfx {
-        shutter,
-        confirm,
-        backlash,
-        heartbeat,
-        awaken,
-        intercom,
-        spatial_fold,
-        heartbeat_timer: 0.0,
-    });
+        Self {
+            shutter,
+            confirm,
+            backlash,
+            heartbeat,
+            awaken,
+            intercom,
+            spatial_fold,
+            heartbeat_timer: 0.0,
+            intercom_cooldown: 0.0,
+        }
+    }
+}
+
+impl ProceduralSfx {
+    pub fn play_intercom_throttled(&mut self, commands: &mut Commands) {
+        if self.intercom_cooldown <= 0.0 {
+            self.intercom_cooldown = 1.2;
+            play_sfx(commands, self.intercom.clone());
+        }
+    }
 }
 
 pub fn play_sfx(commands: &mut Commands, handle: Handle<AudioSource>) {

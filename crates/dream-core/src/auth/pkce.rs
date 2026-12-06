@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::auth::{OAuthConfig, OAuthPreset};
+use crate::auth::{validate_endpoint_url, OAuthConfig, OAuthPreset};
 use crate::logging::{log_event, redact_secret, LogLevel};
 
 /// Generated RFC 7636 PKCE session secrets held only in RAM during authorization.
@@ -89,6 +89,11 @@ pub fn percent_decode(input: &str) -> String {
 
 /// Prepare a full PKCE authorization URL from the player's `OAuthConfig`.
 pub fn build_pkce_session(cfg: &OAuthConfig) -> Result<PkceSession, String> {
+    let auth_url = validate_endpoint_url(&cfg.auth_url)
+        .map_err(|e| format!("Invalid OAuth Auth URL: {e}"))?;
+    let _ = validate_endpoint_url(&cfg.token_url)
+        .map_err(|e| format!("Invalid OAuth Token URL: {e}"))?;
+
     let verifier = generate_code_verifier();
     let challenge = code_challenge_s256(&verifier);
     let state = generate_state();
@@ -101,10 +106,8 @@ pub fn build_pkce_session(cfg: &OAuthConfig) -> Result<PkceSession, String> {
 
     let authorize_url = match cfg.preset {
         OAuthPreset::OpenRouterPkce => {
-            // OpenRouter PKCE uses `callback_url` + `code_challenge` + `code_challenge_method=S256`.
             format!(
-                "{}?callback_url={}&code_challenge={}&code_challenge_method=S256",
-                cfg.auth_url.trim(),
+                "{auth_url}?callback_url={}&code_challenge={}&code_challenge_method=S256",
                 percent_encode(&redirect_uri),
                 percent_encode(&challenge),
             )
@@ -116,9 +119,8 @@ pub fn build_pkce_session(cfg: &OAuthConfig) -> Result<PkceSession, String> {
                 );
             }
             let mut url = format!(
-                "{}?response_type=code&client_id={}&redirect_uri={}&code_challenge={}\
+                "{auth_url}?response_type=code&client_id={}&redirect_uri={}&code_challenge={}\
                  &code_challenge_method=S256&state={}",
-                cfg.auth_url.trim(),
                 percent_encode(cfg.client_id.trim()),
                 percent_encode(&redirect_uri),
                 percent_encode(&challenge),
@@ -141,14 +143,21 @@ pub fn build_pkce_session(cfg: &OAuthConfig) -> Result<PkceSession, String> {
     })
 }
 
-/// Extract `code` (and validate `state` when required) from either a full callback URL,
-/// HTTP request target (`/callback?code=...`), or raw pasted authorization code.
+/// Extract `code` and strictly enforce CSRF `state` validation when `expected_state` is set.
 pub fn parse_callback_code(raw: &str, expected_state: Option<&str>) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty callback input".to_string());
     }
+    // Raw manually-pasted code (no query string) is only accepted when caller explicitly permits it.
     if !trimmed.contains('?') && !trimmed.contains('=') {
+        if expected_state.is_some() {
+            return Err(
+                "Please paste the full callback URL (including ?code=...&state=...) for CSRF \
+                 verification."
+                    .to_string(),
+            );
+        }
         return Ok(trimmed.to_string());
     }
     let query = trimmed
@@ -176,10 +185,10 @@ pub fn parse_callback_code(raw: &str, expected_state: Option<&str>) -> Result<St
         return Err(format!("OAuth provider returned error: {err}"));
     }
     if let Some(expected) = expected_state {
-        if let Some(actual) = state {
-            if actual != expected {
-                return Err("OAuth CSRF state mismatch".to_string());
-            }
+        match state.as_deref() {
+            Some(actual) if actual == expected => {}
+            Some(_) => return Err("OAuth CSRF state mismatch".to_string()),
+            None => return Err("OAuth callback missing mandatory CSRF state".to_string()),
         }
     }
     code.filter(|c| !c.is_empty())
@@ -199,7 +208,8 @@ pub fn open_browser_url(url: &str) -> bool {
     }
 }
 
-/// Listen briefly on `127.0.0.1:<port>` for the OAuth redirect callback and return the code.
+/// Listen on `127.0.0.1:<port>/callback` for the OAuth redirect callback, gracefully ignoring
+/// browser background probes like `/favicon.ico` and enforcing per-connection read timeouts.
 pub async fn await_loopback_code(
     port: u16,
     expected_state: Option<&str>,
@@ -216,42 +226,59 @@ pub async fn await_loopback_code(
         format!("awaiting OAuth PKCE loopback on {addr}"),
     );
 
-    let accept_res = tokio::time::timeout(timeout, listener.accept())
-        .await
-        .map_err(|_| "timed out waiting for browser OAuth callback".to_string())?;
-    let (mut stream, _) = accept_res.map_err(|e| format!("loopback accept failed: {e}"))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("timed out waiting for browser OAuth callback".to_string());
+        }
+        let remaining = deadline - now;
+        let accept_res = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| "timed out waiting for browser OAuth callback".to_string())?;
+        let (mut stream, _) = accept_res.map_err(|e| format!("loopback accept failed: {e}"))?;
 
-    let mut buf = [0u8; 4096];
-    let n = stream
-        .read(&mut buf)
-        .await
-        .map_err(|e| format!("loopback read failed: {e}"))?;
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let request_target = req
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("");
+        let mut buf = [0u8; 4096];
+        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => continue,
+        };
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let request_target = req
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("");
 
-    let result = parse_callback_code(request_target, expected_state);
-    let body = if result.is_ok() {
-        "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
-         <h2>Lucid Shutter Authorization Complete</h2>\
-         <p>You can close this tab and return to the dream.</p></body></html>"
-    } else {
-        "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
-         <h2>Authorization Failed</h2><p>Please check the game log panel.</p></body></html>"
-    };
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+        // Ignore unrelated browser probes (such as /favicon.ico) so they never abort login!
+        let path_only = request_target.split('?').next().unwrap_or("");
+        if path_only != "/callback" {
+            let not_found =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(not_found.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            continue;
+        }
 
-    result
+        let result = parse_callback_code(request_target, expected_state);
+        let body = if result.is_ok() {
+            "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
+             <h2>Lucid Shutter Authorization Complete</h2>\
+             <p>You can close this tab and return to the dream.</p></body></html>"
+        } else {
+            "<html><body style='font-family:sans-serif;text-align:center;padding:48px'>\
+             <h2>Authorization Failed</h2><p>Please check the game log panel.</p></body></html>"
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return result;
+    }
 }
 
 #[derive(Deserialize)]
@@ -275,6 +302,9 @@ pub async fn exchange_code_for_token(
     verifier: &str,
     redirect_uri: &str,
 ) -> Result<OAuthTokenResult, String> {
+    let token_url = validate_endpoint_url(&cfg.token_url)
+        .map_err(|e| format!("Invalid OAuth Token URL: {e}"))?;
+
     if cfg.preset == OAuthPreset::OpenRouterPkce {
         let payload = serde_json::json!({
             "code": code,
@@ -282,19 +312,17 @@ pub async fn exchange_code_for_token(
             "code_challenge_method": "S256"
         });
         let resp = client
-            .post(cfg.token_url.trim())
+            .post(&token_url)
             .json(&payload)
             .send()
             .await
             .map_err(|e| format!("OpenRouter PKCE exchange request failed: {e}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let text = read_bounded_text(resp, 256 * 1024).await?;
+        if !status.is_success() {
             return Err(format!("OpenRouter PKCE HTTP {status}: {text}"));
         }
-        let parsed: OpenRouterKeyResp = resp
-            .json()
-            .await
+        let parsed: OpenRouterKeyResp = serde_json::from_str(&text)
             .map_err(|e| format!("failed to decode OpenRouter key response: {e}"))?;
         log_event(
             LogLevel::Info,
@@ -322,7 +350,7 @@ pub async fn exchange_code_for_token(
     }
 
     let resp = client
-        .post(cfg.token_url.trim())
+        .post(&token_url)
         .header("Accept", "application/json")
         .form(&form)
         .send()
@@ -330,14 +358,16 @@ pub async fn exchange_code_for_token(
         .map_err(|e| format!("OAuth token exchange request failed: {e}"))?;
 
     let status = resp.status();
-    let parsed: StandardTokenResp = resp
-        .json()
-        .await
-        .map_err(|e| format!("OAuth token JSON decode failed (HTTP {status}): {e}"))?;
+    let text = read_bounded_text(resp, 256 * 1024).await?;
+    let parsed: StandardTokenResp = serde_json::from_str(&text)
+        .map_err(|e| format!("OAuth token decode failed (HTTP {status}): {e}"))?;
 
     if let Some(err) = parsed.error {
         let desc = parsed.error_description.unwrap_or_default();
         return Err(format!("OAuth error {err}: {desc}"));
+    }
+    if !status.is_success() {
+        return Err(format!("OAuth token HTTP {status}"));
     }
 
     let access_token = parsed
@@ -359,25 +389,49 @@ pub async fn exchange_code_for_token(
     })
 }
 
+pub(crate) async fn read_bounded_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("HTTP read error: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("HTTP response exceeded {max_bytes} byte limit"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn pkce_challenge_matches_rfc7636_vector() {
-        // RFC 7636 Appendix B test vector.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(code_challenge_s256(verifier), expected);
     }
 
     #[test]
-    fn parses_callback_code_and_rejects_state_mismatch() {
+    fn parses_callback_code_and_rejects_missing_or_mismatched_state() {
         let ok = parse_callback_code("/callback?code=abc%20123&state=xyz", Some("xyz"));
         assert_eq!(ok.unwrap(), "abc 123");
 
         let bad = parse_callback_code("/callback?code=abc&state=wrong", Some("xyz"));
         assert!(bad.is_err());
+
+        // Security regression test: omitting state when expected_state is set MUST fail!
+        let missing = parse_callback_code("/callback?code=abc", Some("xyz"));
+        assert!(missing.is_err());
+
+        let direct_when_required = parse_callback_code("raw_code", Some("xyz"));
+        assert!(direct_when_required.is_err());
 
         let direct = parse_callback_code("manual_code_token", None);
         assert_eq!(direct.unwrap(), "manual_code_token");

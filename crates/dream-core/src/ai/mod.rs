@@ -11,7 +11,8 @@ use crate::ai::prompts::{
     overseer_talkback_user_prompt, parse_ai_verdict_resilient, parse_overseer_reply_resilient,
     AiVerdict,
 };
-use crate::auth::{AiBackendKind, AuthMethod, PlayerAiConfig};
+use crate::auth::pkce::read_bounded_text;
+use crate::auth::{validate_endpoint_url, AiBackendKind, AuthMethod, PlayerAiConfig};
 use crate::blueprint::{parse_blueprint_resilient, ChunkBlueprint, ChunkCoord};
 use crate::flaw::{CaptureTargetSnapshot, FlawCategory};
 use crate::logging::{log_event, LogLevel};
@@ -37,10 +38,14 @@ pub struct AiService {
     client: reqwest::Client,
 }
 
+const MAX_AI_RESPONSE_BYTES: usize = 1024 * 1024;
+
 impl AiService {
     pub fn new() -> Result<Self, AiError> {
         let client = reqwest::Client::builder()
-            .user_agent("LucidShutter/0.2.0")
+            .user_agent("LucidShutter/0.2.1")
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(24))
             .build()
             .map_err(|e| AiError::Http(e.to_string()))?;
@@ -66,7 +71,7 @@ impl AiService {
         let started = Instant::now();
         let sys = chunk_generation_system_prompt(cfg.language);
         let usr = chunk_generation_user_prompt(coord, neighbors, difficulty, act, subject_number);
-        let text = self.complete_prompt(cfg, &sys, &usr, None, 400).await?;
+        let text = self.complete_prompt(cfg, &sys, &usr, None, 900).await?;
         let bp = parse_blueprint_resilient(&text).map_err(AiError::Parse)?;
         log_event(
             LogLevel::Info,
@@ -100,7 +105,7 @@ impl AiService {
         } else {
             None
         };
-        let text = self.complete_prompt(cfg, &sys, &usr, img, 240).await?;
+        let text = self.complete_prompt(cfg, &sys, &usr, img, 420).await?;
         let verdict = parse_ai_verdict_resilient(&text).map_err(AiError::Parse)?;
         log_event(
             LogLevel::Info,
@@ -133,7 +138,7 @@ impl AiService {
         let sys = overseer_system_prompt(cfg.language);
         let usr =
             overseer_flaw_reaction_prompt(subject_number, act, instability, category, flaw_title);
-        let text = self.complete_prompt(cfg, &sys, &usr, None, 180).await?;
+        let text = self.complete_prompt(cfg, &sys, &usr, None, 320).await?;
         parse_overseer_reply_resilient(&text).map_err(AiError::Parse)
     }
 
@@ -161,7 +166,7 @@ impl AiService {
             history,
             player_message,
         );
-        let text = self.complete_prompt(cfg, &sys, &usr, None, 200).await?;
+        let text = self.complete_prompt(cfg, &sys, &usr, None, 320).await?;
         parse_overseer_reply_resilient(&text).map_err(AiError::Parse)
     }
 
@@ -198,7 +203,8 @@ impl AiService {
         png_base64: Option<&str>,
         max_tokens: u32,
     ) -> Result<String, AiError> {
-        let base = cfg.base_url.trim().trim_end_matches('/');
+        let validated = validate_endpoint_url(&cfg.base_url).map_err(AiError::Http)?;
+        let base = validated.trim_end_matches('/');
         let url = if base.ends_with("/chat/completions") {
             base.to_string()
         } else {
@@ -231,7 +237,7 @@ impl AiService {
         if let Some(cred) = cfg.active_credential() {
             req = req.bearer_auth(cred);
         }
-        if base.contains("openrouter.ai") {
+        if base.to_ascii_lowercase().contains("openrouter.ai") {
             req = req
                 .header(
                     "HTTP-Referer",
@@ -242,10 +248,9 @@ impl AiService {
 
         let resp = req.send().await.map_err(|e| AiError::Http(e.to_string()))?;
         let status = resp.status();
-        let text = resp
-            .text()
+        let text = read_bounded_text(resp, MAX_AI_RESPONSE_BYTES)
             .await
-            .map_err(|e| AiError::Http(e.to_string()))?;
+            .map_err(AiError::Http)?;
         if !status.is_success() {
             return Err(AiError::ProviderStatus {
                 status: status.as_u16(),
@@ -255,10 +260,7 @@ impl AiService {
 
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| AiError::Parse(e.to_string()))?;
-        parsed["choices"][0]["message"]["content"]
-            .as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| AiError::Parse("missing choices[0].message.content".to_string()))
+        extract_openai_text(&parsed)
     }
 
     async fn call_gemini(
@@ -269,9 +271,10 @@ impl AiService {
         png_base64: Option<&str>,
         max_tokens: u32,
     ) -> Result<String, AiError> {
-        let base = cfg.base_url.trim().trim_end_matches('/');
+        let validated = validate_endpoint_url(&cfg.base_url).map_err(AiError::Http)?;
+        let base = validated.trim_end_matches('/');
         let model = cfg.model.trim();
-        let mut url = format!("{base}/models/{model}:generateContent");
+        let url = format!("{base}/models/{model}:generateContent");
 
         let mut parts = vec![json!({ "text": user_prompt })];
         if let Some(b64) = png_base64 {
@@ -295,8 +298,7 @@ impl AiService {
         let mut req = match cfg.auth_method {
             AuthMethod::ApiKey => {
                 let key = cfg.active_credential().ok_or(AiError::NotConfigured)?;
-                url = format!("{url}?key={key}");
-                self.client.post(&url)
+                self.client.post(&url).header("x-goog-api-key", key)
             }
             AuthMethod::OAuth => {
                 let token = cfg.active_credential().ok_or(AiError::NotConfigured)?;
@@ -307,10 +309,9 @@ impl AiService {
 
         let resp = req.send().await.map_err(|e| AiError::Http(e.to_string()))?;
         let status = resp.status();
-        let text = resp
-            .text()
+        let text = read_bounded_text(resp, MAX_AI_RESPONSE_BYTES)
             .await
-            .map_err(|e| AiError::Http(e.to_string()))?;
+            .map_err(AiError::Http)?;
         if !status.is_success() {
             return Err(AiError::ProviderStatus {
                 status: status.as_u16(),
@@ -320,10 +321,7 @@ impl AiService {
 
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| AiError::Parse(e.to_string()))?;
-        parsed["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| AiError::Parse("missing Gemini candidate text".to_string()))
+        extract_gemini_text(&parsed)
     }
 
     async fn call_claude(
@@ -334,7 +332,8 @@ impl AiService {
         png_base64: Option<&str>,
         max_tokens: u32,
     ) -> Result<String, AiError> {
-        let base = cfg.base_url.trim().trim_end_matches('/');
+        let validated = validate_endpoint_url(&cfg.base_url).map_err(AiError::Http)?;
+        let base = validated.trim_end_matches('/');
         let url = if base.ends_with("/messages") {
             base.to_string()
         } else {
@@ -373,10 +372,9 @@ impl AiService {
 
         let resp = req.send().await.map_err(|e| AiError::Http(e.to_string()))?;
         let status = resp.status();
-        let text = resp
-            .text()
+        let text = read_bounded_text(resp, MAX_AI_RESPONSE_BYTES)
             .await
-            .map_err(|e| AiError::Http(e.to_string()))?;
+            .map_err(AiError::Http)?;
         if !status.is_success() {
             return Err(AiError::ProviderStatus {
                 status: status.as_u16(),
@@ -386,11 +384,62 @@ impl AiService {
 
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| AiError::Parse(e.to_string()))?;
-        parsed["content"][0]["text"]
-            .as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| AiError::Parse("missing Claude content[0].text".to_string()))
+        extract_claude_text(&parsed)
     }
+}
+
+fn extract_openai_text(parsed: &Value) -> Result<String, AiError> {
+    let content = &parsed["choices"][0]["message"]["content"];
+    if let Some(s) = content.as_str() {
+        if !s.trim().is_empty() {
+            return Ok(s.to_string());
+        }
+    }
+    if let Some(arr) = content.as_array() {
+        let joined = arr
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.trim().is_empty() {
+            return Ok(joined);
+        }
+    }
+    Err(AiError::Parse(
+        "missing choices[0].message.content".to_string(),
+    ))
+}
+
+fn extract_gemini_text(parsed: &Value) -> Result<String, AiError> {
+    if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
+        let joined = parts
+            .iter()
+            .filter(|part| !part.get("thought").and_then(Value::as_bool).unwrap_or(false))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.trim().is_empty() {
+            return Ok(joined);
+        }
+    }
+    Err(AiError::Parse("missing Gemini candidate text".to_string()))
+}
+
+fn extract_claude_text(parsed: &Value) -> Result<String, AiError> {
+    if let Some(blocks) = parsed["content"].as_array() {
+        let joined = blocks
+            .iter()
+            .filter(|blk| blk.get("type").and_then(Value::as_str).unwrap_or("text") == "text")
+            .filter_map(|blk| blk.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.trim().is_empty() {
+            return Ok(joined);
+        }
+    }
+    Err(AiError::Parse(
+        "missing Claude text content block".to_string(),
+    ))
 }
 
 fn truncate_for_log(raw: &str, max_chars: usize) -> String {
@@ -399,4 +448,49 @@ fn truncate_for_log(raw: &str, max_chars: usize) -> String {
         out.push_str("...");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_openai_array_and_claude_thinking_blocks() {
+        let openai = json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        { "type": "text", "text": "{\"valid\":true}" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(extract_openai_text(&openai).unwrap(), "{\"valid\":true}");
+
+        let claude = json!({
+            "content": [
+                { "type": "thinking", "thinking": "hmm..." },
+                { "type": "text", "text": "{\"dialogue\":\"Calm down.\"}" }
+            ]
+        });
+        assert_eq!(
+            extract_claude_text(&claude).unwrap(),
+            "{\"dialogue\":\"Calm down.\"}"
+        );
+
+        let gemini = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "internal" },
+                        { "text": "{\"theme\":\"poolroom\"}" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_gemini_text(&gemini).unwrap(),
+            "{\"theme\":\"poolroom\"}"
+        );
+    }
 }

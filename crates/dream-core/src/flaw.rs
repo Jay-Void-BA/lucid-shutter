@@ -13,6 +13,7 @@ use crate::{Difficulty, TARGET_FLAWS};
 pub enum FlawCategory {
     #[default]
     WeavingGlitch,
+    #[serde(other)]
     PhysicalAnomaly,
     NonEuclideanMutation,
     SemanticViolation,
@@ -157,51 +158,94 @@ pub fn evaluate_capture_hybrid(
     difficulty: Difficulty,
     elapsed_secs: f32,
     next_index: usize,
+    lang: Language,
 ) -> JudgeOutcome {
+    let zh = lang == Language::Chinese;
+    let dup_msg = || {
+        if zh {
+            "该处破绽已归档，重复拍摄会推高同化度。".to_string()
+        } else {
+            "Already archived. Repeating evidence raises assimilation.".to_string()
+        }
+    };
+
     let key = snapshot.dedup_key();
     if captured_keys.contains(&key) {
         return JudgeOutcome::InstantRejected {
             assimilation_added: difficulty.false_capture_assimilation() * 0.5,
-            dream_comment: "Already archived. Repeating evidence raises assimilation.".to_string(),
+            dream_comment: dup_msg(),
         };
     }
 
-    // 1) Catching AI terrain while still Pending or Weaving -> instant hit.
+    // 1) Catching AI terrain while still Pending or Weaving -> instant hit (deduped per chunk!).
     if matches!(
         snapshot.chunk_state,
         ChunkLifecycle::Pending | ChunkLifecycle::Weaving { .. }
     ) {
+        let weave_key = format!("weave:{}:{}", snapshot.chunk.x, snapshot.chunk.z);
+        if captured_keys.contains(&weave_key) {
+            return JudgeOutcome::InstantRejected {
+                assimilation_added: difficulty.false_capture_assimilation() * 0.5,
+                dream_comment: dup_msg(),
+            };
+        }
         return JudgeOutcome::InstantAccepted(FlawEvidence {
             index: next_index,
-            dedup_key: format!("weave:{}:{}", snapshot.chunk.x, snapshot.chunk.z),
+            dedup_key: weave_key,
             category: FlawCategory::WeavingGlitch,
-            title: format!(
-                "Unfinished Dream Seam ({}, {})",
-                snapshot.chunk.x, snapshot.chunk.z
-            ),
-            dream_comment: "Caught the dreamer mid-render before the walls solidified.".to_string(),
+            title: if zh {
+                format!("未完成梦境接缝 ({}, {})", snapshot.chunk.x, snapshot.chunk.z)
+            } else {
+                format!(
+                    "Unfinished Dream Seam ({}, {})",
+                    snapshot.chunk.x, snapshot.chunk.z
+                )
+            },
+            dream_comment: if zh {
+                "在墙体尚未完全固化前抓拍到正在编织的梦境接缝。".to_string()
+            } else {
+                "Caught the dreamer mid-render before the walls solidified.".to_string()
+            },
             captured_at_secs: elapsed_secs,
             judged_by_ai: false,
         });
     }
 
     // 2) Non-Euclidean spatial anomalies (behind-the-back shift, weeping chair, spatial loop).
-    if snapshot.prop_anomaly.is_non_euclidean()
-        || ((snapshot.chunk_was_mutated || snapshot.chunk_has_non_euclidean)
-            && snapshot.player_tag == FlawCategory::NonEuclideanMutation)
-    {
-        let comment = snapshot
-            .flaw_hint
-            .clone()
-            .unwrap_or_else(|| "Non-Euclidean spatial distortion confirmed.".to_string());
+    let room_level_ne = snapshot.prop_anomaly == AnomalyKind::None
+        && (snapshot.chunk_was_mutated || snapshot.chunk_has_non_euclidean)
+        && snapshot.player_tag == FlawCategory::NonEuclideanMutation;
+    if snapshot.prop_anomaly.is_non_euclidean() || room_level_ne {
+        let ne_key = if room_level_ne {
+            format!("ne_room:{}:{}", snapshot.chunk.x, snapshot.chunk.z)
+        } else {
+            key
+        };
+        if captured_keys.contains(&ne_key) {
+            return JudgeOutcome::InstantRejected {
+                assimilation_added: difficulty.false_capture_assimilation() * 0.5,
+                dream_comment: dup_msg(),
+            };
+        }
+        let comment = snapshot.flaw_hint.clone().unwrap_or_else(|| {
+            if zh {
+                "已证实非欧几里得空间折叠或背后改写。".to_string()
+            } else {
+                "Non-Euclidean spatial distortion confirmed.".to_string()
+            }
+        });
         return JudgeOutcome::InstantAccepted(FlawEvidence {
             index: next_index,
-            dedup_key: key,
+            dedup_key: ne_key,
             category: FlawCategory::NonEuclideanMutation,
-            title: format!(
-                "Non-Euclidean Fold ({}, {})",
-                snapshot.chunk.x, snapshot.chunk.z
-            ),
+            title: if zh {
+                format!("非欧空间折叠 ({}, {})", snapshot.chunk.x, snapshot.chunk.z)
+            } else {
+                format!(
+                    "Non-Euclidean Fold ({}, {})",
+                    snapshot.chunk.x, snapshot.chunk.z
+                )
+            },
             dream_comment: comment,
             captured_at_secs: elapsed_secs,
             judged_by_ai: false,
@@ -210,10 +254,17 @@ pub fn evaluate_capture_hybrid(
 
     // 3) Physical / spatial anomalies (gravity, ceiling stairs, backwards clock, Escher tilt).
     if snapshot.prop_anomaly.is_physical_anomaly() {
-        let title = snapshot
-            .prop_kind
-            .map(|k| format!("Anomalous {}", k.label()))
-            .unwrap_or_else(|| "Spatial Anomaly".to_string());
+        let title = if zh {
+            format!(
+                "物理违常 ({}, {})",
+                snapshot.chunk.x, snapshot.chunk.z
+            )
+        } else {
+            snapshot
+                .prop_kind
+                .map(|k| format!("Anomalous {}", k.label()))
+                .unwrap_or_else(|| "Spatial Anomaly".to_string())
+        };
         let comment = snapshot
             .flaw_hint
             .clone()
@@ -241,12 +292,22 @@ pub fn evaluate_capture_hybrid(
             .flaw_hint
             .clone()
             .or_else(|| snapshot.prop_text.clone())
-            .unwrap_or_else(|| "Uncanny facility signage contradicted reality.".to_string());
+            .unwrap_or_else(|| {
+                if zh {
+                    "设施铭牌包含自相矛盾的梦境逻辑文本。".to_string()
+                } else {
+                    "Uncanny facility signage contradicted reality.".to_string()
+                }
+            });
         return JudgeOutcome::InstantAccepted(FlawEvidence {
             index: next_index,
             dedup_key: key,
             category: FlawCategory::SemanticViolation,
-            title: "Impossible Signage".to_string(),
+            title: if zh {
+                "荒诞设施铭牌".to_string()
+            } else {
+                "Impossible Signage".to_string()
+            },
             dream_comment: comment,
             captured_at_secs: elapsed_secs,
             judged_by_ai: false,
@@ -256,7 +317,11 @@ pub fn evaluate_capture_hybrid(
     // 5) Normal decoy / empty wall -> dream backlash.
     JudgeOutcome::InstantRejected {
         assimilation_added: difficulty.false_capture_assimilation(),
-        dream_comment: "Ordinary calibration prop. Assimilation rising.".to_string(),
+        dream_comment: if zh {
+            "这只是正常校准设施，同化度上升。".to_string()
+        } else {
+            "Ordinary calibration prop. Assimilation rising.".to_string()
+        },
     }
 }
 
@@ -283,12 +348,69 @@ mod tests {
     }
 
     #[test]
-    fn capturing_weaving_terrain_succeeds_instantly() {
+    fn capturing_weaving_terrain_succeeds_once_then_dedups() {
         let mut snap = base_snapshot();
         snap.chunk_state = ChunkLifecycle::Weaving { progress: 0.4 };
-        let keys = HashSet::new();
-        let res = evaluate_capture_hybrid(&snap, &keys, true, Difficulty::Liminal, 5.0, 1);
-        assert!(matches!(res, JudgeOutcome::InstantAccepted(_)));
+        let mut keys = HashSet::new();
+        let res = evaluate_capture_hybrid(
+            &snap,
+            &keys,
+            true,
+            Difficulty::Liminal,
+            5.0,
+            1,
+            Language::English,
+        );
+        let ev = match res {
+            JudgeOutcome::InstantAccepted(ev) => ev,
+            other => panic!("expected first acceptance, got {other:?}"),
+        };
+        keys.insert(ev.dedup_key);
+        // Aiming at a different prop in the same weaving chunk MUST be rejected as duplicate!
+        snap.prop_id = Some("p2".to_string());
+        let second = evaluate_capture_hybrid(
+            &snap,
+            &keys,
+            true,
+            Difficulty::Liminal,
+            5.5,
+            2,
+            Language::English,
+        );
+        assert!(matches!(second, JudgeOutcome::InstantRejected { .. }));
+    }
+
+    #[test]
+    fn mutated_room_non_euclidean_dedups_across_normal_props() {
+        let mut snap = base_snapshot();
+        snap.chunk_was_mutated = true;
+        snap.player_tag = FlawCategory::NonEuclideanMutation;
+        let mut keys = HashSet::new();
+        let first = evaluate_capture_hybrid(
+            &snap,
+            &keys,
+            false,
+            Difficulty::Liminal,
+            8.0,
+            1,
+            Language::Chinese,
+        );
+        let ev = match first {
+            JudgeOutcome::InstantAccepted(ev) => ev,
+            other => panic!("expected first acceptance, got {other:?}"),
+        };
+        keys.insert(ev.dedup_key);
+        snap.prop_id = Some("other_normal_prop".to_string());
+        let second = evaluate_capture_hybrid(
+            &snap,
+            &keys,
+            false,
+            Difficulty::Liminal,
+            9.0,
+            2,
+            Language::Chinese,
+        );
+        assert!(matches!(second, JudgeOutcome::InstantRejected { .. }));
     }
 
     #[test]
@@ -296,7 +418,15 @@ mod tests {
         let mut snap = base_snapshot();
         snap.prop_anomaly = AnomalyKind::WeepingShift;
         let keys = HashSet::new();
-        let res = evaluate_capture_hybrid(&snap, &keys, false, Difficulty::Liminal, 7.0, 1);
+        let res = evaluate_capture_hybrid(
+            &snap,
+            &keys,
+            false,
+            Difficulty::Liminal,
+            7.0,
+            1,
+            Language::English,
+        );
         match res {
             JudgeOutcome::InstantAccepted(ev) => {
                 assert_eq!(ev.category, FlawCategory::NonEuclideanMutation);

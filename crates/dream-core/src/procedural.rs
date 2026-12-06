@@ -185,13 +185,18 @@ pub fn generate_procedural_chunk(
     let mut non_euclidean = NonEuclideanEffect::None;
 
     // Backrooms / Poolrooms structural pillars & alcoves that create sightline occlusion!
-    let pillar_positions = if theme == RoomTheme::FluorescentHall {
+    let pillar_positions = if theme == RoomTheme::Poolroom {
         vec![
-            [rng.gen_range(-3.6..-1.8), 0.0, rng.gen_range(-3.6..-1.8)],
-            [rng.gen_range(1.8..3.6), 0.0, rng.gen_range(1.6..3.6)],
+            [-4.65, 0.0, -4.65],
+            [4.65, 0.0, 4.65],
+        ]
+    } else if theme == RoomTheme::FluorescentHall {
+        vec![
+            [rng.gen_range(-3.8..-2.2), 0.0, rng.gen_range(-3.8..-2.2)],
+            [rng.gen_range(2.2..3.8), 0.0, rng.gen_range(2.0..3.8)],
         ]
     } else {
-        vec![[rng.gen_range(-3.5..-2.0), 0.0, rng.gen_range(-3.5..-2.0)]]
+        vec![[rng.gen_range(-3.8..-2.3), 0.0, rng.gen_range(-3.8..-2.3)]]
     };
     for (i, pos) in pillar_positions.into_iter().enumerate() {
         props.push(PropSpec {
@@ -227,7 +232,7 @@ pub fn generate_procedural_chunk(
         props.push(PropSpec {
             id: "origin_plaque".to_string(),
             kind: PropKind::Plaque,
-            pos: [2.8, 1.75, -4.45],
+            pos: [3.7, 1.75, -5.72],
             rot_y: 0.0,
             scale: 1.0,
             text: Some(welcome.to_string()),
@@ -237,7 +242,7 @@ pub fn generate_procedural_chunk(
         props.push(PropSpec {
             id: "origin_ladder".to_string(),
             kind: PropKind::PoolLadder,
-            pos: [-3.4, 0.0, 2.2],
+            pos: [-3.92, 0.0, 2.0],
             rot_y: FRAC_PI_2,
             scale: 1.0,
             text: None,
@@ -255,7 +260,7 @@ pub fn generate_procedural_chunk(
             props.push(PropSpec {
                 id: format!("sign_{}_{}", coord.x, coord.z),
                 kind: PropKind::Plaque,
-                pos: [-2.8, 1.75, -4.48],
+                pos: [-3.7, 1.75, -5.72],
                 rot_y: 0.0,
                 scale: 1.0,
                 text: Some(txt.to_string()),
@@ -268,7 +273,7 @@ pub fn generate_procedural_chunk(
             props.push(PropSpec {
                 id: format!("decoy_clock_{}_{}", coord.x, coord.z),
                 kind: PropKind::WallClock,
-                pos: [-2.2, 2.35, 4.48],
+                pos: [-3.7, 2.35, 5.72],
                 rot_y: PI,
                 scale: 1.0,
                 text: None,
@@ -309,7 +314,7 @@ pub fn generate_procedural_chunk(
                 props.push(PropSpec {
                     id: format!("graffiti_{}_{}", coord.x, coord.z),
                     kind: PropKind::Graffiti,
-                    pos: [3.4, 1.55, 4.45],
+                    pos: [3.7, 1.55, 5.72],
                     rot_y: PI,
                     scale: 1.0,
                     text: Some(archive.note_for(note_idx, lang)),
@@ -321,8 +326,8 @@ pub fn generate_procedural_chunk(
                 props.push(PropSpec {
                     id: format!("ladder_{}_{}", coord.x, coord.z),
                     kind: PropKind::PoolLadder,
-                    pos: [rng.gen_range(2.2..3.8), 0.0, rng.gen_range(1.5..3.4)],
-                    rot_y: rng.gen_range(0.0..TAU),
+                    pos: [3.92, 0.0, rng.gen_range(-2.2..2.2)],
+                    rot_y: -FRAC_PI_2,
                     scale: 1.0,
                     text: None,
                     anomaly: AnomalyKind::None,
@@ -349,7 +354,7 @@ pub fn generate_procedural_chunk(
                     } else {
                         PropKind::PlantPot
                     },
-                    pos: [rng.gen_range(1.9..3.8), 0.0, rng.gen_range(1.6..3.6)],
+                    pos: [rng.gen_range(2.2..3.9), 0.0, rng.gen_range(2.0..3.8)],
                     rot_y: rng.gen_range(0.0..TAU),
                     scale: 1.0,
                     text: None,
@@ -371,7 +376,7 @@ pub fn generate_procedural_chunk(
             props.push(PropSpec {
                 id: format!("corner_note_{}_{}", coord.x, coord.z),
                 kind: PropKind::Graffiti,
-                pos: [-3.6, 1.4, 4.46],
+                pos: [-3.7, 1.45, 5.72],
                 rot_y: PI,
                 scale: 0.9,
                 text: Some(archive.note_for(idx, lang)),
@@ -387,7 +392,8 @@ pub fn generate_procedural_chunk(
             Difficulty::Abyss => 0.32,
         };
         if rng.gen_bool(flaw_chance) {
-            let (flaw_prop, ne_effect) = spawn_flaw_prop(&mut rng, coord, difficulty, act, lang);
+            let (flaw_prop, ne_effect) =
+                spawn_flaw_prop(&mut rng, coord, theme, difficulty, act, lang);
             non_euclidean = ne_effect;
             props.push(flaw_prop);
         }
@@ -459,10 +465,13 @@ fn pick_act_theme(rng: &mut StdRng, act: u8) -> RoomTheme {
 fn spawn_flaw_prop(
     rng: &mut StdRng,
     coord: ChunkCoord,
+    theme: RoomTheme,
     difficulty: Difficulty,
     act: u8,
     lang: Language,
 ) -> (PropSpec, NonEuclideanEffect) {
+    let zh = lang == Language::Chinese;
+    let is_pool = theme == RoomTheme::Poolroom;
     let roll: f32 = rng.gen();
     let semantic_cut = match difficulty {
         Difficulty::Lucid => 0.25,
@@ -476,12 +485,12 @@ fn spawn_flaw_prop(
             Language::English => SEMANTIC_PLAQUES_EN,
         };
         let (text, hint) = table[rng.gen_range(0..table.len())];
-        // Tuck plaques onto varied walls so players must scan all 4 sides of each room.
+        // Mount plaques flush against solid wall panels (clear of +-1.7m doorways).
         let wall_pick = rng.gen_range(0..3);
         let (pos, rot_y) = match wall_pick {
-            0 => ([3.2, 1.75, -4.48], 0.0),
-            1 => ([4.48, 1.75, 2.2], -FRAC_PI_2),
-            _ => ([-4.48, 1.75, -2.4], FRAC_PI_2),
+            0 => ([3.7, 1.75, -5.72], 0.0),
+            1 => ([5.72, 1.75, 3.7], -FRAC_PI_2),
+            _ => ([-5.72, 1.75, -3.7], FRAC_PI_2),
         };
         return (
             PropSpec {
@@ -506,12 +515,20 @@ fn spawn_flaw_prop(
             PropSpec {
                 id: format!("flaw_float_{}_{}", coord.x, coord.z),
                 kind: PropKind::Chair,
-                pos: [rng.gen_range(-3.6..-1.8), 1.65, rng.gen_range(1.6..3.6)],
+                pos: if is_pool {
+                    [-4.5, 1.65, 2.8]
+                } else {
+                    [rng.gen_range(-3.6..-2.0), 1.65, rng.gen_range(2.0..3.8)]
+                },
                 rot_y: 0.7,
                 scale: 1.0,
                 text: None,
                 anomaly: AnomalyKind::FloatingGravity,
-                flaw_hint: Some("Chair hovers in mid-air behind the partition".to_string()),
+                flaw_hint: Some(if zh {
+                    "椅子违背重力悬停在半空中".to_string()
+                } else {
+                    "Chair hovers in mid-air against gravity".to_string()
+                }),
             },
             NonEuclideanEffect::None,
         ),
@@ -519,14 +536,20 @@ fn spawn_flaw_prop(
             PropSpec {
                 id: format!("flaw_stairs_{}_{}", coord.x, coord.z),
                 kind: PropKind::Staircase,
-                pos: [3.0, 0.0, -0.5],
+                pos: if is_pool {
+                    [4.55, 0.0, -2.6]
+                } else {
+                    [3.3, 0.0, -1.6]
+                },
                 rot_y: FRAC_PI_2,
                 scale: 1.0,
                 text: None,
                 anomaly: AnomalyKind::CeilingStaircase,
-                flaw_hint: Some(
-                    "Staircase climbs straight into a solid concrete ceiling".to_string(),
-                ),
+                flaw_hint: Some(if zh {
+                    "楼梯笔直通向封死的混凝土天花板".to_string()
+                } else {
+                    "Staircase climbs straight into a solid concrete ceiling".to_string()
+                }),
             },
             NonEuclideanEffect::None,
         ),
@@ -534,12 +557,16 @@ fn spawn_flaw_prop(
             PropSpec {
                 id: format!("flaw_clock_{}_{}", coord.x, coord.z),
                 kind: PropKind::WallClock,
-                pos: [3.1, 2.45, -4.48],
+                pos: [3.7, 2.45, -5.72],
                 rot_y: 0.0,
                 scale: 0.95,
                 text: None,
                 anomaly: AnomalyKind::BackwardsClock,
-                flaw_hint: Some("Wall clock hand quietly spins counter-clockwise".to_string()),
+                flaw_hint: Some(if zh {
+                    "挂钟指针正悄无声息地逆时针倒转".to_string()
+                } else {
+                    "Wall clock hand quietly spins counter-clockwise".to_string()
+                }),
             },
             NonEuclideanEffect::None,
         ),
@@ -547,12 +574,20 @@ fn spawn_flaw_prop(
             PropSpec {
                 id: format!("flaw_inverted_{}_{}", coord.x, coord.z),
                 kind: PropKind::Desk,
-                pos: [-2.8, 0.85, 2.8],
+                pos: if is_pool {
+                    [-4.5, 0.85, -1.8]
+                } else {
+                    [-2.8, 0.85, 2.8]
+                },
                 rot_y: 0.4,
                 scale: 1.0,
                 text: None,
                 anomaly: AnomalyKind::UpsideDownProp,
-                flaw_hint: Some("Facility desk rests completely upside-down".to_string()),
+                flaw_hint: Some(if zh {
+                    "设施办公桌完全上下颠倒地立在地面上".to_string()
+                } else {
+                    "Facility desk rests completely upside-down".to_string()
+                }),
             },
             NonEuclideanEffect::None,
         ),
@@ -560,12 +595,20 @@ fn spawn_flaw_prop(
             PropSpec {
                 id: format!("flaw_shadow_{}_{}", coord.x, coord.z),
                 kind: PropKind::Pillar,
-                pos: [2.2, 0.0, -2.2],
+                pos: if is_pool {
+                    [4.5, 0.0, -4.4]
+                } else {
+                    [2.6, 0.0, -2.6]
+                },
                 rot_y: 0.0,
                 scale: 1.0,
                 text: None,
                 anomaly: AnomalyKind::InvertedShadow,
-                flaw_hint: Some("Pillar casts a dark shadow straight toward the light".to_string()),
+                flaw_hint: Some(if zh {
+                    "柱子的阴影朝向光源方向反向拉长".to_string()
+                } else {
+                    "Pillar casts a dark shadow straight toward the light".to_string()
+                }),
             },
             NonEuclideanEffect::None,
         ),
@@ -574,12 +617,20 @@ fn spawn_flaw_prop(
             PropSpec {
                 id: format!("flaw_weeping_{}_{}", coord.x, coord.z),
                 kind: PropKind::Chair,
-                pos: [2.6, 0.0, -2.8],
+                pos: if is_pool {
+                    [4.55, 0.0, -1.2]
+                } else {
+                    [2.8, 0.0, -2.8]
+                },
                 rot_y: 0.0,
                 scale: 1.05,
                 text: None,
                 anomaly: AnomalyKind::WeepingShift,
-                flaw_hint: Some("Chair silently moved closer whenever you looked away".to_string()),
+                flaw_hint: Some(if zh {
+                    "每次移开视线时，椅子都在悄然逼近".to_string()
+                } else {
+                    "Chair silently moved closer whenever you looked away".to_string()
+                }),
             },
             NonEuclideanEffect::None,
         ),
@@ -588,14 +639,20 @@ fn spawn_flaw_prop(
             PropSpec {
                 id: format!("flaw_scale_{}_{}", coord.x, coord.z),
                 kind: PropKind::Chair,
-                pos: [-2.4, 0.0, -2.5],
+                pos: if is_pool {
+                    [-4.55, 0.0, 0.4]
+                } else {
+                    [-2.6, 0.0, -2.5]
+                },
                 rot_y: 0.5,
                 scale: 1.85,
                 text: None,
                 anomaly: AnomalyKind::ImpossibleScale,
-                flaw_hint: Some(
-                    "Object warps between giant and miniature whenever you look away".to_string(),
-                ),
+                flaw_hint: Some(if zh {
+                    "移开视线后物体在巨型与微缩比例间违常跳变".to_string()
+                } else {
+                    "Object warps between giant and miniature whenever you look away".to_string()
+                }),
             },
             NonEuclideanEffect::BreathingStretch,
         ),
@@ -604,14 +661,24 @@ fn spawn_flaw_prop(
             PropSpec {
                 id: format!("flaw_loop_{}_{}", coord.x, coord.z),
                 kind: PropKind::DoorFrame,
-                pos: [0.0, 0.0, -2.6],
+                pos: if is_pool {
+                    [0.0, 0.0, -4.55]
+                } else {
+                    [0.0, 0.0, -2.6]
+                },
                 rot_y: 0.0,
                 scale: 1.0,
-                text: Some("LOOP CORRIDOR — THRESHOLD REPEATS".to_string()),
+                text: Some(if zh {
+                    "循环回廊 —— 门框空间首尾闭合".to_string()
+                } else {
+                    "LOOP CORRIDOR — THRESHOLD REPEATS".to_string()
+                }),
                 anomaly: AnomalyKind::SpatialLoop,
-                flaw_hint: Some(
-                    "Non-Euclidean spatial loop bends this corridor back on itself".to_string(),
-                ),
+                flaw_hint: Some(if zh {
+                    "非欧空间折叠让这段走廊不断回环".to_string()
+                } else {
+                    "Non-Euclidean spatial loop bends this corridor back on itself".to_string()
+                }),
             },
             NonEuclideanEffect::LoopCorridor,
         ),
@@ -620,15 +687,23 @@ fn spawn_flaw_prop(
             PropSpec {
                 id: format!("flaw_escher_{}_{}", coord.x, coord.z),
                 kind: PropKind::ExitSign,
-                pos: [0.0, 2.85, -4.35],
+                pos: [0.0, 3.30, -5.70],
                 rot_y: 0.0,
                 scale: 1.0,
-                text: Some("HORIZON DRIFT +6.5 DEG".to_string()),
+                text: Some(if zh {
+                    "重力地平线偏移 +6.5°".to_string()
+                } else {
+                    "HORIZON DRIFT +6.5 DEG".to_string()
+                }),
                 anomaly: AnomalyKind::EscherTilt,
-                flaw_hint: Some("Room walls and horizon tilt off true gravity".to_string()),
+                flaw_hint: Some(if zh {
+                    "房间内重力地平线与陈设发生违常倾斜".to_string()
+                } else {
+                    "Room horizon and furnishings tilt off true vertical gravity".to_string()
+                }),
             },
             if rng.gen_bool(0.5) {
-                NonEuclideanEffect::EscherTilt { degrees: 6.5 }
+                NonEuclideanEffect::EscherTilt
             } else {
                 NonEuclideanEffect::BreathingStretch
             },
@@ -646,73 +721,125 @@ pub fn mutate_chunk_behind_back(
     lang: Language,
     archive: &SubjectArchive,
 ) -> (ChunkBlueprint, String) {
+    let zh = lang == Language::Chinese;
     let mut rng = StdRng::seed_from_u64(hash_coord(seed, coord, 100 + mutation_index as u64));
     let mut next = blueprint.clone();
     let mode = rng.gen_range(0..4);
+    let is_pool = next.theme == RoomTheme::Poolroom;
 
     let summary = match mode {
         0 => {
+            // Keep freestanding doorway clear of Level 0 partition wall (z=0.6) and Poolroom basin.
+            let pos = if is_pool {
+                [0.0, 0.0, -4.55]
+            } else {
+                [rng.gen_range(-2.2..2.2), 0.0, -1.8]
+            };
             next.props.push(PropSpec {
                 id: format!("shift_door_{}_{}_{}", coord.x, coord.z, mutation_index),
                 kind: PropKind::DoorFrame,
-                pos: [rng.gen_range(-2.0..2.0), 0.0, rng.gen_range(-2.0..2.0)],
-                rot_y: rng.gen_range(0.0..PI),
+                pos,
+                rot_y: if is_pool { 0.0 } else { rng.gen_range(0.0..PI) },
                 scale: 1.05,
-                text: Some("IMPOSSIBLE FREESTANDING DOORWAY".to_string()),
+                text: Some(if zh {
+                    "凭空出现的独立门框".to_string()
+                } else {
+                    "IMPOSSIBLE FREESTANDING DOORWAY".to_string()
+                }),
                 anomaly: AnomalyKind::NonEuclideanShift,
-                flaw_hint: Some("Freestanding doorway appeared behind your back".to_string()),
+                flaw_hint: Some(if zh {
+                    "背对期间房间里凭空多出一扇独立门框".to_string()
+                } else {
+                    "Freestanding doorway appeared behind your back".to_string()
+                }),
             });
-            "A freestanding doorway materialized behind you.".to_string()
+            if zh {
+                "你背后凭空多出了一扇独立门框。".to_string()
+            } else {
+                "A freestanding doorway materialized behind you.".to_string()
+            }
         }
         1 => {
-            // Full Non-Euclidean Theme Swap! The room you just left turned into Backstage/ServerCore!
+            // Full Non-Euclidean Theme Swap! Remove stale pool ladders from old theme.
             next.theme = if act >= 3 {
                 RoomTheme::ServerCore
             } else {
                 RoomTheme::BackstageMaintenance
             };
+            next.props.retain(|p| p.kind != PropKind::PoolLadder);
             next.light_rgb = [0.98, 0.56, 0.50];
             next.non_euclidean = NonEuclideanEffect::BreathingStretch;
             next.props.push(PropSpec {
                 id: format!("shift_swap_{}_{}_{}", coord.x, coord.z, mutation_index),
                 kind: PropKind::Graffiti,
-                pos: [0.0, 1.75, 2.2],
+                pos: [3.7, 1.65, 5.72],
                 rot_y: PI,
                 scale: 1.1,
                 text: Some(archive.note_for(mutation_index as usize, lang)),
                 anomaly: AnomalyKind::NonEuclideanShift,
-                flaw_hint: Some(
-                    "Entire room behind you transformed into backstage maintenance".to_string(),
-                ),
+                flaw_hint: Some(if zh {
+                    "身后的整间房在你转身时突变为后台维护通道".to_string()
+                } else {
+                    "Entire room behind you transformed into backstage maintenance".to_string()
+                }),
             });
-            "The room you just left transformed behind your back.".to_string()
+            if zh {
+                "你刚刚离开的房间在背后发生了整室异变。".to_string()
+            } else {
+                "The room you just left transformed behind your back.".to_string()
+            }
         }
         2 => {
+            let pos = if is_pool {
+                [4.55, 0.0, 0.4]
+            } else {
+                [2.6, 0.0, -1.6]
+            };
             next.props.push(PropSpec {
                 id: format!("shift_weeping_{}_{}_{}", coord.x, coord.z, mutation_index),
                 kind: PropKind::Chair,
-                pos: [0.0, 0.0, 1.2],
+                pos,
                 rot_y: PI,
                 scale: 1.05,
                 text: None,
                 anomaly: AnomalyKind::WeepingShift,
-                flaw_hint: Some("Chair followed you out of view and blocked the hall".to_string()),
+                flaw_hint: Some(if zh {
+                    "椅子趁你移开视线时悄悄尾随并挡在通道旁".to_string()
+                } else {
+                    "Chair followed you out of view and blocked the hall".to_string()
+                }),
             });
-            "Something dragged across the floor behind you.".to_string()
+            if zh {
+                "身后传来某种家具拖过地面的摩擦声。".to_string()
+            } else {
+                "Something dragged across the floor behind you.".to_string()
+            }
         }
         _ => {
-            next.non_euclidean = NonEuclideanEffect::EscherTilt { degrees: 7.0 };
+            next.non_euclidean = NonEuclideanEffect::EscherTilt;
             next.props.push(PropSpec {
                 id: format!("shift_exit_{}_{}_{}", coord.x, coord.z, mutation_index),
                 kind: PropKind::ExitSign,
-                pos: [0.0, 2.75, 2.2],
+                pos: [0.0, 3.30, 5.70],
                 rot_y: PI,
                 scale: 1.1,
-                text: Some("EXIT MOVED WHILE YOU LOOKED AWAY".to_string()),
+                text: Some(if zh {
+                    "出口标识在你移开视线时发生了移位".to_string()
+                } else {
+                    "EXIT MOVED WHILE YOU LOOKED AWAY".to_string()
+                }),
                 anomaly: AnomalyKind::NonEuclideanShift,
-                flaw_hint: Some("Room tilted and exit sign relocated behind you".to_string()),
+                flaw_hint: Some(if zh {
+                    "身后房间重力轴倾斜，出口标识凭空移位".to_string()
+                } else {
+                    "Room tilted and exit sign relocated behind you".to_string()
+                }),
             });
-            "The room behind you subtly tilted off its axis.".to_string()
+            if zh {
+                "身后的房间似乎偏离了原本的重力轴。".to_string()
+            } else {
+                "The room behind you subtly tilted off its axis.".to_string()
+            }
         }
     };
 

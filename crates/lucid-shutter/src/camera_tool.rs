@@ -1,17 +1,13 @@
-use std::io::Cursor;
-
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::window::{CursorGrabMode, PrimaryWindow};
-use dream_core::blueprint::{AnomalyKind, NonEuclideanEffect};
+use dream_core::blueprint::{AnomalyKind, NonEuclideanEffect, PropKind};
 use dream_core::director::ChunkLifecycle;
 use dream_core::flaw::{
     evaluate_capture_hybrid, CaptureTargetSnapshot, FlawCategory, FlawEvidence, JudgeOutcome,
 };
 use dream_core::logging::{log_event, LogLevel};
-use dream_core::narrative::offline_backlash_reaction;
+use dream_core::narrative::{offline_backlash_reaction, Language};
 
 use crate::app_state::{
     CommsOverlayState, GameSession, GameState, LogPanelState, LucidCameraState, ToastNotice,
@@ -20,7 +16,7 @@ use crate::app_state::{
 use crate::audio::{play_sfx, ProceduralSfx};
 use crate::player::MainCamera;
 use crate::runtime_bridge::RuntimeBridge;
-use crate::world_render::InspectableTarget;
+use crate::world_render::{InspectableTarget, WallCollider};
 
 /// Marker for the 3D handheld camera viewmodel attached to `MainCamera`.
 #[derive(Component)]
@@ -60,11 +56,12 @@ pub fn attach_handheld_camera(
         ..default()
     });
 
+    // Compact viewmodel positioned safely inside the player's 0.36m wall-collision radius!
     commands.entity(cam_entity).with_children(|parent| {
         parent
             .spawn((
                 HandheldCameraModel,
-                Transform::from_xyz(0.32, -0.26, -0.52),
+                Transform::from_xyz(0.19, -0.15, -0.28).with_scale(Vec3::splat(0.58)),
                 Visibility::default(),
             ))
             .with_children(|cam| {
@@ -75,30 +72,50 @@ pub fn attach_handheld_camera(
                 cam.spawn((
                     Mesh3d(meshes.add(Cuboid::new(0.10, 0.05, 0.08))),
                     MeshMaterial3d(body_mat),
-                    Transform::from_xyz(0.0, 0.09, 0.0),
+                    Transform::from_xyz(0.0, 0.095, 0.0),
                 ));
                 cam.spawn((
                     Mesh3d(meshes.add(Cylinder::new(0.055, 0.08))),
                     MeshMaterial3d(lens_mat),
-                    Transform::from_xyz(0.0, 0.0, -0.07)
+                    Transform::from_xyz(0.0, 0.0, -0.095)
                         .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
                 ));
                 cam.spawn((
                     Mesh3d(meshes.add(Cylinder::new(0.044, 0.015))),
                     MeshMaterial3d(glass_mat),
-                    Transform::from_xyz(0.0, 0.0, -0.11)
+                    Transform::from_xyz(0.0, 0.0, -0.142)
                         .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
                 ));
                 cam.spawn((
                     Mesh3d(meshes.add(Sphere::new(0.011))),
                     MeshMaterial3d(led_mat),
-                    Transform::from_xyz(0.09, 0.045, 0.055),
+                    Transform::from_xyz(0.09, 0.045, 0.062),
                 ));
             });
     });
 }
 
-/// Update handheld camera raising, breathing sway, prop-prioritized scanning, clean screenshot
+fn prop_kind_localized(kind: PropKind, lang: Language) -> &'static str {
+    match (kind, lang) {
+        (PropKind::Pillar, Language::Chinese) => "立柱",
+        (PropKind::Chair, Language::Chinese) => "座椅",
+        (PropKind::Desk, Language::Chinese) => "办公桌",
+        (PropKind::PoolLadder, Language::Chinese) => "泳池扶梯",
+        (PropKind::Staircase, Language::Chinese) => "楼梯",
+        (PropKind::WallClock, Language::Chinese) => "挂钟",
+        (PropKind::Plaque, Language::Chinese) => "墙面铭牌",
+        (PropKind::DoorFrame, Language::Chinese) => "门框",
+        (PropKind::CeilingLight, Language::Chinese) => "吸顶荧光灯",
+        (PropKind::PlantPot, Language::Chinese) => "盆栽",
+        (PropKind::ExitSign, Language::Chinese) => "安全出口灯",
+        (PropKind::Terminal, Language::Chinese) => "SOMNA 诊断终端",
+        (PropKind::Graffiti, Language::Chinese) => "受试者涂鸦",
+        (PropKind::ServerRack, Language::Chinese) => "机柜",
+        (_, Language::English) => kind.label(),
+    }
+}
+
+/// Update handheld camera raising, breathing sway, wall-occluded OBB scanning, clean screenshot
 /// capture sequencing, and desktop/multi-touch shutter firing.
 #[allow(clippy::too_many_arguments)]
 pub fn update_lucid_camera(
@@ -118,18 +135,20 @@ pub fn update_lucid_camera(
     cam_q: Query<&GlobalTransform, With<MainCamera>>,
     mut model_q: Query<(&mut Transform, &mut Visibility), With<HandheldCameraModel>>,
     targets_q: Query<(&GlobalTransform, &InspectableTarget)>,
+    walls_q: Query<&WallCollider>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
     if cam_state.flash_timer > 0.0 {
         cam_state.flash_timer = (cam_state.flash_timer - dt).max(0.0);
     }
 
-    // Complete 1-frame clean screenshot capture BEFORE entering `Judging` modal so Vision AI
-    // sees the pure 3D viewfinder image instead of the dark dialog box!
+    // Complete clean screenshot capture (before flash & before Judging modal) with safe fallback timeout!
     if cam_state.waiting_for_clean_screenshot {
         cam_state.screenshot_wait_timer -= dt;
         if cam_state.screenshot_wait_timer <= 0.0 {
             cam_state.waiting_for_clean_screenshot = false;
+            cam_state.flash_timer = 0.25;
+            play_sfx(&mut commands, sfx.shutter.clone());
             next_state.set(GameState::Judging);
         }
         return;
@@ -137,7 +156,7 @@ pub fn update_lucid_camera(
 
     let playable = matches!(*state.get(), GameState::Playing | GameState::Bedroom);
     if let Ok((mut model_tf, mut vis)) = model_q.get_single_mut() {
-        *vis = if playable {
+        *vis = if playable && !session.progress.sixth_flaw_found {
             Visibility::Visible
         } else {
             Visibility::Hidden
@@ -145,16 +164,17 @@ pub fn update_lucid_camera(
         if playable {
             let target_blend = if cam_state.raised { 1.0 } else { 0.0 };
             cam_state.aim_blend += (target_blend - cam_state.aim_blend) * (dt * 10.0).min(1.0);
-            let hip = Vec3::new(0.32, -0.26, -0.52);
-            let raised = Vec3::new(0.0, -0.22, -0.34);
-            let sway = session.stamina.camera_sway_amplitude() * 1.4;
+            let hip = Vec3::new(0.19, -0.15, -0.28);
+            let raised = Vec3::new(0.0, -0.13, -0.20);
+            let sway = session.stamina.camera_sway_amplitude() * 0.9;
             let phase = session.stamina.breath_phase;
-            let offset = Vec3::new(phase.cos() * sway * 0.4, phase.sin() * sway * 0.6, 0.0);
+            let offset = Vec3::new(phase.cos() * sway * 0.35, phase.sin() * sway * 0.5, 0.0);
             model_tf.translation = hip.lerp(raised, cam_state.aim_blend) + offset;
         }
     }
 
-    if !playable || log_panel.visible || comms.open {
+    if !playable || log_panel.visible || comms.open || session.progress.sixth_flaw_found {
+        touch.pending_shutter_tap = false;
         return;
     }
 
@@ -168,28 +188,60 @@ pub fn update_lucid_camera(
     let ray_origin = cam_gtf.translation();
     let ray_dir = cam_gtf.forward().as_vec3();
 
-    let hit = raycast_inspectable(ray_origin, ray_dir, 16.0, &targets_q);
+    let lang = session.config.language;
+    let zh = lang == Language::Chinese;
+    let hit = raycast_inspectable(ray_origin, ray_dir, 16.0, &targets_q, &walls_q);
     if let Some(target) = &hit {
         let kind_label = target
             .prop_kind
-            .map(|k| k.label())
-            .unwrap_or("Dream Frontier Seam");
+            .map(|k| prop_kind_localized(k, lang))
+            .unwrap_or(if zh {
+                "梦境未编织边界"
+            } else {
+                "Dream Frontier Seam"
+            });
         cam_state.scanned_label = if target.is_bedroom_sixth_flaw {
-            format!("OBJECT: {kind_label}")
+            if zh {
+                format!("检视对象：{kind_label}")
+            } else {
+                format!("OBJECT: {kind_label}")
+            }
         } else if let Some(chunk) = session.director.chunks.get(&target.chunk) {
             match chunk.lifecycle {
-                ChunkLifecycle::Pending => "WARNING: UNWOVEN AI VOID SEAM".to_string(),
-                ChunkLifecycle::Weaving { progress } => {
-                    format!("GENERATING TERRAIN ({:.0}%)", progress * 100.0)
+                ChunkLifecycle::Pending => {
+                    if zh {
+                        "警告：未编织 AI 虚空接缝".to_string()
+                    } else {
+                        "WARNING: UNWOVEN AI VOID SEAM".to_string()
+                    }
                 }
-                ChunkLifecycle::Settled => format!("TARGET: {kind_label}"),
+                ChunkLifecycle::Weaving { progress } => {
+                    if zh {
+                        format!("正在生成地形 ({:.0}%)", progress * 100.0)
+                    } else {
+                        format!("GENERATING TERRAIN ({:.0}%)", progress * 100.0)
+                    }
+                }
+                ChunkLifecycle::Settled => {
+                    if zh {
+                        format!("目标：{kind_label}")
+                    } else {
+                        format!("TARGET: {kind_label}")
+                    }
+                }
             }
+        } else if zh {
+            format!("目标：{kind_label}")
         } else {
             format!("TARGET: {kind_label}")
         };
         cam_state.scanned_sign_text = target.sign_text.clone();
     } else {
-        cam_state.scanned_label = "SCANNING...".to_string();
+        cam_state.scanned_label = if zh {
+            "扫描中...".to_string()
+        } else {
+            "SCANNING...".to_string()
+        };
         cam_state.scanned_sign_text = None;
     }
 
@@ -235,12 +287,14 @@ pub fn fire_lucid_shutter(
     sfx: &ProceduralSfx,
     hit: Option<InspectableTarget>,
 ) {
-    cam_state.flash_timer = 0.25;
-    play_sfx(commands, sfx.shutter.clone());
+    let zh = session.config.language == Language::Chinese;
 
     if current_state == GameState::Bedroom {
+        cam_state.flash_timer = 0.25;
+        play_sfx(commands, sfx.shutter.clone());
         if hit.as_ref().is_some_and(|t| t.is_bedroom_sixth_flaw) {
             session.progress.sixth_flaw_found = true;
+            cam_state.raised = false;
             play_sfx(commands, sfx.confirm.clone());
             play_sfx(commands, sfx.intercom.clone());
             log_event(
@@ -250,7 +304,11 @@ pub fn fire_lucid_shutter(
             );
         } else {
             toast.show(
-                "Everything looks calm... inspect the calendar, clock, or sunlight angle.",
+                if zh {
+                    "表面一切安详……再仔细看看挂历日期、挂钟方向或清晨光斑的角度。"
+                } else {
+                    "Everything looks calm... inspect the calendar, clock, or sunlight angle."
+                },
                 Color::srgb(0.88, 0.88, 0.92),
                 3.0,
             );
@@ -314,45 +372,34 @@ pub fn fire_lucid_shutter(
     cam_state.pending_capture = Some(snapshot);
     cam_state.awaiting_ai_judge = false;
 
-    // BUGFIX: When Vision AI is active, snap the screenshot while STILL in `Playing` so the
-    // Judging modal doesn't cover the 3D image! Enter `Judging` right after capture completes.
+    // When Vision AI is active, capture a completely clean frame BEFORE firing the white flash
+    // overlay or opening the dark Judging dialog, then encode PNG on a background thread!
     if session.config.is_external_ai_ready() && session.config.vision_enabled {
         cam_state.waiting_for_clean_screenshot = true;
-        cam_state.screenshot_wait_timer = 0.22;
+        cam_state.screenshot_wait_timer = 0.65;
         commands
             .spawn(Screenshot::primary_window())
             .observe(on_screenshot_captured);
     } else {
         cam_state.waiting_for_clean_screenshot = false;
+        cam_state.flash_timer = 0.25;
+        play_sfx(commands, sfx.shutter.clone());
         next_state.set(GameState::Judging);
     }
 }
 
 fn on_screenshot_captured(
     trigger: Trigger<ScreenshotCaptured>,
-    mut cam_state: ResMut<LucidCameraState>,
-    mut next_state: ResMut<NextState<GameState>>,
+    session: Res<GameSession>,
+    bridge: Res<RuntimeBridge>,
 ) {
     let img = trigger.event().0.clone();
-    if let Ok(dyn_img) = img.try_into_dynamic() {
-        let resized = dyn_img.thumbnail(512, 512);
-        let mut buf = Cursor::new(Vec::new());
-        if resized.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
-            let encoded = STANDARD.encode(buf.into_inner());
-            if let Some(snap) = cam_state.pending_capture.as_mut() {
-                snap.screenshot_png_base64 = Some(encoded);
-            }
-            log_event(
-                LogLevel::Debug,
-                "camera",
-                "captured clean 512px PNG screenshot prior to Judging modal",
-            );
-        }
-    }
-    if cam_state.waiting_for_clean_screenshot {
-        cam_state.waiting_for_clean_screenshot = false;
-        next_state.set(GameState::Judging);
-    }
+    bridge.spawn_screenshot_encode(session.run_id, img);
+    log_event(
+        LogLevel::Debug,
+        "camera",
+        "dispatched clean 3D frame to background PNG encoder",
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -380,6 +427,7 @@ pub fn submit_pending_capture(
         session.config.difficulty,
         session.progress.elapsed_secs,
         session.progress.flaw_count() + 1,
+        session.config.language,
     );
 
     match outcome {
@@ -406,7 +454,7 @@ pub fn submit_pending_capture(
         }
         JudgeOutcome::NeedsAiJudge(snap) => {
             cam_state.awaiting_ai_judge = true;
-            bridge.spawn_ai_judge(session.config.clone(), snap);
+            bridge.spawn_ai_judge(session.run_id, session.config.clone(), snap);
         }
     }
 }
@@ -422,6 +470,27 @@ pub fn apply_accepted_flaw(
     bridge: &RuntimeBridge,
     evidence: FlawEvidence,
 ) {
+    let zh = session.config.language == Language::Chinese;
+    if session
+        .progress
+        .captured_keys
+        .contains(&evidence.dedup_key)
+    {
+        cam_state.pending_capture = None;
+        cam_state.awaiting_ai_judge = false;
+        toast.show(
+            if zh {
+                "该处破绽已归档，请寻找其他异常点。"
+            } else {
+                "This flaw is already archived. Search for a new anomaly."
+            },
+            Color::srgb(0.95, 0.78, 0.36),
+            3.0,
+        );
+        next_state.set(GameState::Playing);
+        return;
+    }
+
     let title = evidence.title.clone();
     let cat = evidence.category;
     let comment = evidence.dream_comment.clone();
@@ -433,7 +502,12 @@ pub fn apply_accepted_flaw(
     session.director.act = session.narrative.act;
 
     let five_flaw_ending = session.narrative.resolve_five_flaw_ending();
-    session.progress.record_accepted(evidence, five_flaw_ending);
+    if !session.progress.record_accepted(evidence, five_flaw_ending) {
+        cam_state.pending_capture = None;
+        cam_state.awaiting_ai_judge = false;
+        next_state.set(GameState::Playing);
+        return;
+    }
     cam_state.pending_capture = None;
     cam_state.awaiting_ai_judge = false;
 
@@ -449,6 +523,7 @@ pub fn apply_accepted_flaw(
 
     // Ask A.R.I.A. to broadcast a dynamic in-character reaction for this flaw & Act!
     bridge.spawn_overseer_flaw_reaction(
+        session.run_id,
         session.config.clone(),
         session.narrative.subject_number,
         session.narrative.act,
@@ -464,7 +539,11 @@ pub fn apply_accepted_flaw(
     } else {
         play_sfx(commands, sfx.confirm.clone());
         toast.show(
-            format!("FLAW CONFIRMED ({count}/5): {title} — {comment}"),
+            if zh {
+                format!("已确认破绽 ({count}/5)：{title} —— {comment}")
+            } else {
+                format!("FLAW CONFIRMED ({count}/5): {title} — {comment}")
+            },
             Color::srgb(0.45, 0.96, 0.72),
             4.2,
         );
@@ -484,6 +563,7 @@ pub fn apply_rejected_flaw(
     dream_comment: String,
     player_pose: Option<([f32; 2], [f32; 2])>,
 ) {
+    let zh = session.config.language == Language::Chinese;
     cam_state.pending_capture = None;
     cam_state.awaiting_ai_judge = false;
     play_sfx(commands, sfx.backlash.clone());
@@ -512,7 +592,11 @@ pub fn apply_rejected_flaw(
         next_state.set(GameState::Awakening);
     } else {
         toast.show(
-            format!("FALSE CAPTURE (+{assimilation_added:.0}% Assimilation): {dream_comment}"),
+            if zh {
+                format!("误判反噬 (+{assimilation_added:.0}% 同化)：{dream_comment}")
+            } else {
+                format!("FALSE CAPTURE (+{assimilation_added:.0}% Assimilation): {dream_comment}")
+            },
             Color::srgb(1.0, 0.40, 0.42),
             4.2,
         );
@@ -520,24 +604,41 @@ pub fn apply_rejected_flaw(
     }
 }
 
-/// Prop-prioritized analytic raycast: explicit 3D props always win over broad room weaving boxes
-/// so walking inside a materializing room never blocks aiming at a prop right in front of you!
+/// Wall-occluded, rotation-accurate local-space OBB raycast prioritizing props over room zones.
 pub fn raycast_inspectable(
     origin: Vec3,
     dir: Vec3,
     max_dist: f32,
     targets: &Query<(&GlobalTransform, &InspectableTarget)>,
+    walls: &Query<&WallCollider>,
 ) -> Option<InspectableTarget> {
+    let mut wall_t = max_dist;
+    for wall in walls.iter() {
+        let min = Vec3::new(wall.min.x, 0.0, wall.min.y);
+        let max = Vec3::new(wall.max.x, 3.85, wall.max.y);
+        if let Some(t) = intersect_ray_aabb(origin, dir, min, max) {
+            if t > 0.05 && t < wall_t {
+                wall_t = t;
+            }
+        }
+    }
+
     let mut best_prop_t = max_dist;
     let mut best_prop: Option<InspectableTarget> = None;
     let mut best_zone_t = max_dist;
     let mut best_zone: Option<InspectableTarget> = None;
 
     for (gtf, target) in targets.iter() {
-        let center = gtf.translation();
-        let min = center - target.half_extents;
-        let max = center + target.half_extents;
-        if let Some(t) = intersect_ray_aabb(origin, dir, min, max) {
+        let inv = gtf.affine().inverse();
+        let local_origin = inv.transform_point3(origin);
+        let local_dir = inv.transform_vector3(dir);
+        let min = target.center_offset - target.half_extents;
+        let max = target.center_offset + target.half_extents;
+        if let Some(t) = intersect_ray_aabb(local_origin, local_dir, min, max) {
+            // Reject targets occluded behind solid walls (0.16m grace allows wall-mounted plaques/clocks).
+            if t > wall_t + 0.16 {
+                continue;
+            }
             if target.prop_id.is_some() {
                 if t < best_prop_t {
                     best_prop_t = t;

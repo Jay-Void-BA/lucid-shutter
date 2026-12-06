@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::auth::OAuthConfig;
+use crate::auth::pkce::read_bounded_text;
+use crate::auth::{validate_endpoint_url, OAuthConfig};
 use crate::logging::{log_event, redact_secret, LogLevel};
 
 /// RFC 8628 Device Authorization prompt shown to the player across Desktop & Mobile.
@@ -41,9 +42,10 @@ pub async fn start_device_flow(
     if cfg.client_id.trim().is_empty() {
         return Err("Please enter your own OAuth Client ID for Device Flow login.".to_string());
     }
-    if cfg.device_code_url.trim().is_empty() {
-        return Err("Device code endpoint URL is empty.".to_string());
-    }
+    let device_url = validate_endpoint_url(&cfg.device_code_url)
+        .map_err(|e| format!("Invalid Device Code URL: {e}"))?;
+    let _ = validate_endpoint_url(&cfg.token_url)
+        .map_err(|e| format!("Invalid OAuth Token URL: {e}"))?;
 
     let mut form = vec![("client_id", cfg.client_id.trim())];
     if !cfg.scope.trim().is_empty() {
@@ -51,22 +53,20 @@ pub async fn start_device_flow(
     }
 
     let resp = client
-        .post(cfg.device_code_url.trim())
+        .post(&device_url)
         .header("Accept", "application/json")
         .form(&form)
         .send()
         .await
         .map_err(|e| format!("device authorization request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+    let status = resp.status();
+    let body = read_bounded_text(resp, 256 * 1024).await?;
+    if !status.is_success() {
         return Err(format!("device flow HTTP {status}: {body}"));
     }
 
-    let prompt: DeviceCodePrompt = resp
-        .json()
-        .await
+    let prompt: DeviceCodePrompt = serde_json::from_str(&body)
         .map_err(|e| format!("failed to parse device code response: {e}"))?;
     log_event(
         LogLevel::Info,
@@ -85,6 +85,8 @@ pub async fn poll_device_token(
     cfg: &OAuthConfig,
     prompt: &DeviceCodePrompt,
 ) -> Result<(String, Option<String>), String> {
+    let token_url = validate_endpoint_url(&cfg.token_url)
+        .map_err(|e| format!("Invalid OAuth Token URL: {e}"))?;
     let mut interval_secs = prompt.interval.max(3);
     let max_polls = (prompt.expires_in / interval_secs).clamp(5, 90);
 
@@ -97,17 +99,20 @@ pub async fn poll_device_token(
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ];
         let resp = client
-            .post(cfg.token_url.trim())
+            .post(&token_url)
             .header("Accept", "application/json")
             .form(&form)
             .send()
             .await
             .map_err(|e| format!("device token poll failed: {e}"))?;
 
-        let parsed: DevicePollResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("failed to decode device token response: {e}"))?;
+        let status = resp.status();
+        let body = read_bounded_text(resp, 256 * 1024).await?;
+        if status.is_server_error() {
+            continue;
+        }
+        let parsed: DevicePollResponse = serde_json::from_str(&body)
+            .map_err(|e| format!("failed to decode device token (HTTP {status}): {e}"))?;
 
         if let Some(token) = parsed.access_token.filter(|t| !t.is_empty()) {
             log_event(
@@ -128,7 +133,7 @@ pub async fn poll_device_token(
                 let desc = parsed.error_description.unwrap_or_default();
                 return Err(format!("device flow failed ({err}): {desc}"));
             }
-            None => return Err("unexpected empty device poll response".to_string()),
+            None => return Err(format!("unexpected empty device poll (HTTP {status})")),
         }
     }
 

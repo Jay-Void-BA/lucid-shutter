@@ -54,6 +54,10 @@ pub enum TouchZoneKind {
     DPadDown,
     DPadLeft,
     DPadRight,
+    DPadUpLeft,
+    DPadUpRight,
+    DPadDownLeft,
+    DPadDownRight,
     DPadSprint,
     BtnSprint,
     BtnCamera,
@@ -169,17 +173,28 @@ pub struct CommsOverlayState {
 #[derive(Resource)]
 pub struct GameSession {
     pub config: PlayerAiConfig,
+    /// Uncommitted draft edited while inside the Settings screen (committed on Save, discarded on Back).
+    pub draft_config: Option<PlayerAiConfig>,
     pub archive: SubjectArchive,
     pub narrative: NarrativeState,
     pub director: DreamDirector,
     pub stamina: HumanStamina,
     pub progress: DreamRunProgress,
+    /// Monotonic run identifier used to discard stale async AI / screenshot events from previous runs.
+    pub run_id: u64,
     pub seed: u64,
     pub settings_tab: SettingsTab,
     pub active_field: Option<ActiveTextField>,
     pub prev_active_field: Option<ActiveTextField>,
+    pub ime_request_nonce: u64,
+    pub prev_ime_nonce: u64,
     pub ime_preedit: String,
+    pub android_ime_prev_text: String,
     pub show_virtual_kb: bool,
+    pub virtual_kb_shift: bool,
+    pub just_locked_cursor: bool,
+    pub last_log_revision: u64,
+    pub last_log_filter: LogLevel,
     pub oauth_status: String,
     pub oauth_manual_code: String,
     pub oauth_device_prompt: Option<(String, String)>,
@@ -187,6 +202,7 @@ pub struct GameSession {
     pub current_ambient: String,
     pub current_chunk: ChunkCoord,
     pub spatial_loop_cooldown: f32,
+    pub void_frontier_notice_cooldown: f32,
 }
 
 impl GameSession {
@@ -195,19 +211,29 @@ impl GameSession {
         let diff = config.difficulty;
         let lang = config.language;
         let subj = archive.next_subject_number;
+        let log_level = config.log_level;
         Self {
             director: DreamDirector::new(seed, diff, lang, archive.clone()),
-            narrative: NarrativeState::new(subj, lang),
+            narrative: NarrativeState::new(subj, lang, &archive),
             config,
+            draft_config: None,
             archive,
             stamina: HumanStamina::new(),
             progress: DreamRunProgress::new(),
+            run_id: 1,
             seed,
             settings_tab: SettingsTab::AiAndAuth,
             active_field: None,
             prev_active_field: None,
+            ime_request_nonce: 0,
+            prev_ime_nonce: 0,
             ime_preedit: String::new(),
+            android_ime_prev_text: String::new(),
             show_virtual_kb: false,
+            virtual_kb_shift: false,
+            just_locked_cursor: false,
+            last_log_revision: u64::MAX,
+            last_log_filter: log_level,
             oauth_status: "Player-provided API Key / OAuth (zero repo secrets).".to_string(),
             oauth_manual_code: String::new(),
             oauth_device_prompt: None,
@@ -215,17 +241,33 @@ impl GameSession {
             current_ambient: String::new(),
             current_chunk: ChunkCoord::new(0, 0),
             spatial_loop_cooldown: 0.0,
+            void_frontier_notice_cooldown: 0.0,
         }
     }
 
+    /// Config currently being edited (the Settings draft if open, otherwise live config).
+    pub fn editing_config(&self) -> &PlayerAiConfig {
+        self.draft_config.as_ref().unwrap_or(&self.config)
+    }
+
+    pub fn editing_config_mut(&mut self) -> &mut PlayerAiConfig {
+        self.draft_config.as_mut().unwrap_or(&mut self.config)
+    }
+
+    pub fn focus_field(&mut self, field: ActiveTextField) {
+        self.active_field = Some(field);
+        self.ime_request_nonce = self.ime_request_nonce.wrapping_add(1);
+    }
+
     pub fn start_fresh_dream(&mut self) {
+        self.run_id = self.run_id.wrapping_add(1);
         self.seed = self
             .seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let subj = self.archive.next_subject_number;
         let lang = self.config.language;
-        self.narrative = NarrativeState::new(subj, lang);
+        self.narrative = NarrativeState::new(subj, lang, &self.archive);
         self.director = DreamDirector::new(
             self.seed,
             self.config.difficulty,
@@ -238,5 +280,6 @@ impl GameSession {
         self.current_chunk = ChunkCoord::new(0, 0);
         self.current_ambient.clear();
         self.spatial_loop_cooldown = 0.0;
+        self.void_frontier_notice_cooldown = 0.0;
     }
 }

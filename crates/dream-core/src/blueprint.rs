@@ -45,6 +45,7 @@ impl ChunkCoord {
 pub enum RoomTheme {
     /// Level 37 Poolrooms: glossy white/aqua ceramic tiles, shallow glowing caustic water, arches.
     #[default]
+    #[serde(other)]
     Poolroom,
     /// Level 0 Backrooms: damp mono-yellow patterned wallpaper, acoustic drop ceiling, stained carpet.
     FluorescentHall,
@@ -104,17 +105,18 @@ impl RoomTheme {
 }
 
 /// Active Non-Euclidean spatial phenomenon altering room geometry or player traversal.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NonEuclideanEffect {
     #[default]
+    #[serde(other)]
     None,
     /// Walking across the room threshold seamlessly loops you backward along the hallway.
     LoopCorridor,
     /// Room ceiling/walls subtly breathe and stretch while you move through it.
     BreathingStretch,
-    /// Room interior geometry subtly tilts off true gravity horizon (Escher unease).
-    EscherTilt { degrees: f32 },
+    /// Room interior geometry and camera horizon subtly tilt off true gravity (Escher unease).
+    EscherTilt,
 }
 
 /// Walkable doorway openings along the four cardinal edges of a chunk.
@@ -150,6 +152,7 @@ fn default_true() -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum PropKind {
     #[default]
+    #[serde(other)]
     Pillar,
     Chair,
     Desk,
@@ -195,6 +198,7 @@ impl PropKind {
 #[serde(rename_all = "snake_case")]
 pub enum AnomalyKind {
     #[default]
+    #[serde(other)]
     None,
     FloatingGravity,
     CeilingStaircase,
@@ -317,9 +321,17 @@ impl ChunkBlueprint {
     /// Clamp untrusted AI numeric values so geometry and lights stay inside safe liminal bounds.
     pub fn sanitize(&mut self) {
         for c in &mut self.light_rgb {
-            *c = c.clamp(0.25, 1.0);
+            *c = if c.is_finite() {
+                c.clamp(0.25, 1.0)
+            } else {
+                0.92
+            };
         }
-        self.fog_density = self.fog_density.clamp(0.015, 0.11);
+        self.fog_density = if self.fog_density.is_finite() {
+            self.fog_density.clamp(0.015, 0.11)
+        } else {
+            default_fog_density()
+        };
         if self.ambient_note.trim().is_empty() {
             self.ambient_note = default_ambient_note();
         }
@@ -330,10 +342,27 @@ impl ChunkBlueprint {
             if prop.id.trim().is_empty() {
                 prop.id = format!("prop_{idx}");
             }
-            prop.pos[0] = prop.pos[0].clamp(-4.6, 4.6);
-            prop.pos[1] = prop.pos[1].clamp(0.0, 3.6);
-            prop.pos[2] = prop.pos[2].clamp(-4.6, 4.6);
-            prop.scale = prop.scale.clamp(0.45, 2.2);
+            let wall_mounted = matches!(
+                prop.kind,
+                PropKind::WallClock | PropKind::Plaque | PropKind::Graffiti | PropKind::ExitSign
+            );
+            let xz_limit = if wall_mounted { 5.74 } else { 4.8 };
+            for axis in &mut prop.pos {
+                if !axis.is_finite() {
+                    *axis = 0.0;
+                }
+            }
+            prop.pos[0] = prop.pos[0].clamp(-xz_limit, xz_limit);
+            prop.pos[1] = prop.pos[1].clamp(0.0, 3.65);
+            prop.pos[2] = prop.pos[2].clamp(-xz_limit, xz_limit);
+            if !prop.rot_y.is_finite() {
+                prop.rot_y = 0.0;
+            }
+            prop.scale = if prop.scale.is_finite() {
+                prop.scale.clamp(0.45, 2.2)
+            } else {
+                1.0
+            };
             if prop.anomaly == AnomalyKind::FloatingGravity && prop.pos[1] < 1.1 {
                 prop.pos[1] = 1.65;
             }
@@ -432,5 +461,32 @@ mod tests {
         assert!(bp.doors.north && bp.doors.south);
         assert!(bp.fog_density <= 0.11);
         assert_eq!(bp.props[0].anomaly, AnomalyKind::WeepingShift);
+    }
+
+    #[test]
+    fn gracefully_handles_unknown_llm_enum_values_and_wall_prop_bounds() {
+        let raw = r#"{
+            "theme": "hallucinated_arcade",
+            "non_euclidean": "escher_tilt",
+            "props": [
+                {
+                    "id": "wall_sign",
+                    "kind": "plaque",
+                    "pos": [3.7, 1.75, -5.72],
+                    "anomaly": "hallucinated_bug"
+                },
+                {
+                    "id": "mystery",
+                    "kind": "laser_cat",
+                    "pos": [0.0, 0.0, 0.0]
+                }
+            ]
+        }"#;
+        let bp = parse_blueprint_resilient(raw).expect("unknown enums should degrade cleanly");
+        assert_eq!(bp.theme, RoomTheme::Poolroom);
+        assert_eq!(bp.non_euclidean, NonEuclideanEffect::EscherTilt);
+        assert!((bp.props[0].pos[2] - (-5.72)).abs() < 0.001);
+        assert_eq!(bp.props[0].anomaly, AnomalyKind::None);
+        assert_eq!(bp.props[1].kind, PropKind::Pillar);
     }
 }

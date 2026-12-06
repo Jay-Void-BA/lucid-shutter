@@ -2,13 +2,47 @@ pub mod device_flow;
 pub mod pkce;
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::logging::{log_event, redact_secret, LogLevel};
 use crate::narrative::{Language, SubjectArchive};
 use crate::Difficulty;
+
+static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Configure platform-native persistent app storage directory (Android `internal_data_path`,
+/// iOS `$HOME/Library/Application Support/LucidShutter`) before reading or saving configs.
+pub fn set_app_data_dir(dir: PathBuf) {
+    let _ = APP_DATA_DIR.set(dir);
+}
+
+/// Enforce HTTPS for all remote endpoints while allowing plain HTTP strictly on local loopback
+/// (for local Ollama / LM Studio / self-hosted proxies).
+pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Endpoint URL is empty.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    if lower.starts_with("http://localhost")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://[::1]")
+    {
+        return Ok(trimmed.to_string());
+    }
+    Err(
+        "Refusing to transmit credentials over non-HTTPS remote URL (only https:// or local \
+         http://127.0.0.1 / http://localhost allowed)."
+            .to_string(),
+    )
+}
 
 /// Selectable mobile touch locomotion styles inspired by Minecraft Bedrock Edition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -17,7 +51,7 @@ pub enum TouchControlScheme {
     /// Floating/fixed virtual thumbstick (push forward past 82% to auto-sprint).
     #[default]
     Joystick,
-    /// Classic Bedrock 4-way translucent directional D-Pad with slide-between-arrows support.
+    /// Classic Bedrock 4-way + diagonal translucent D-Pad with slide-between-arrows support.
     DPad,
 }
 
@@ -254,6 +288,9 @@ pub struct PlayerAiConfig {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
+    /// Ephemeral API key injected via `LUCID_AI_API_KEY` env var (never silently written to disk).
+    #[serde(skip)]
+    pub env_api_key_override: Option<String>,
     pub vision_enabled: bool,
     pub oauth: OAuthConfig,
     pub difficulty: Difficulty,
@@ -275,6 +312,7 @@ impl Default for PlayerAiConfig {
                 .to_string(),
             model: AiBackendKind::OpenAiCompatible.default_model().to_string(),
             api_key: String::new(),
+            env_api_key_override: None,
             vision_enabled: true,
             oauth: OAuthConfig::default(),
             difficulty: Difficulty::Liminal,
@@ -289,7 +327,17 @@ impl Default for PlayerAiConfig {
 impl PlayerAiConfig {
     pub fn active_credential(&self) -> Option<&str> {
         let raw = match self.auth_method {
-            AuthMethod::ApiKey => self.api_key.trim(),
+            AuthMethod::ApiKey => {
+                let stored = self.api_key.trim();
+                if !stored.is_empty() {
+                    stored
+                } else {
+                    self.env_api_key_override
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                }
+            }
             AuthMethod::OAuth => self.oauth.access_token.trim(),
         };
         if raw.is_empty() {
@@ -307,7 +355,9 @@ impl PlayerAiConfig {
             return true;
         }
         let url = self.base_url.to_ascii_lowercase();
-        url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1")
+        url.starts_with("http://localhost")
+            || url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://[::1]")
     }
 
     pub fn redacted_credential_summary(&self) -> String {
@@ -319,14 +369,27 @@ impl PlayerAiConfig {
 }
 
 pub fn config_file_path() -> Option<PathBuf> {
+    if let Some(dir) = APP_DATA_DIR.get() {
+        return Some(dir.join("player_config.json"));
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         directories::ProjectDirs::from("com", "LucidShutter", "LucidShutter")
             .map(|dirs| dirs.config_dir().join("player_config.json"))
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     {
-        Some(std::env::temp_dir().join("lucid-shutter-player-config.json"))
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("LucidShutter")
+                .join("player_config.json")
+        })
+    }
+    #[cfg(target_os = "android")]
+    {
+        None
     }
 }
 
@@ -340,10 +403,11 @@ pub fn load_player_config() -> PlayerAiConfig {
         .and_then(|raw| serde_json::from_str::<PlayerAiConfig>(&raw).ok())
         .unwrap_or_default();
 
-    if cfg.api_key.is_empty() {
+    if cfg.api_key.trim().is_empty() {
         if let Ok(key) = std::env::var("LUCID_AI_API_KEY") {
-            if !key.trim().is_empty() {
-                cfg.api_key = key.trim().to_string();
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                cfg.env_api_key_override = Some(trimmed.to_string());
                 if cfg.backend == AiBackendKind::OfflineProcedural {
                     cfg.backend = AiBackendKind::OpenAiCompatible;
                 }
@@ -363,14 +427,35 @@ pub fn load_player_config() -> PlayerAiConfig {
     cfg
 }
 
+/// Write a private JSON file atomically (`tmp` + `rename`) with `0600` permissions on Unix.
+fn write_private_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to open temp file: {e}"))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("failed to write temp file: {e}"))?;
+        let _ = file.sync_all();
+    }
+    fs::rename(&tmp_path, path).map_err(|e| format!("failed to commit atomic save: {e}"))
+}
+
 pub fn save_player_config(cfg: &PlayerAiConfig) -> Result<PathBuf, String> {
     let path = config_file_path().ok_or_else(|| "unable to resolve OS config path".to_string())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create config dir: {e}"))?;
-    }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("failed to serialize config: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("failed to write config: {e}"))?;
+    write_private_atomic(&path, &json)?;
     log_event(
         LogLevel::Info,
         "auth",
@@ -394,13 +479,9 @@ pub fn load_subject_archive() -> SubjectArchive {
 
 pub fn save_subject_archive(archive: &SubjectArchive) -> Result<(), String> {
     let path = archive_file_path().ok_or_else(|| "unable to resolve archive path".to_string())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
-    }
     let json = serde_json::to_string_pretty(archive)
         .map_err(|e| format!("failed to serialize archive: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("failed to write archive: {e}"))?;
-    Ok(())
+    write_private_atomic(&path, &json)
 }
 
 #[cfg(test)]
@@ -423,5 +504,25 @@ mod tests {
         OAuthPreset::GitHubDeviceFlow.apply_defaults(&mut oauth, &mut cfg);
         assert_eq!(oauth.preset, OAuthPreset::GitHubDeviceFlow);
         assert!(oauth.device_code_url.contains("github.com/login/device"));
+    }
+
+    #[test]
+    fn endpoint_validator_enforces_https_for_remote_urls() {
+        assert!(validate_endpoint_url("https://api.openai.com/v1").is_ok());
+        assert!(validate_endpoint_url("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_endpoint_url("http://localhost:8080/v1").is_ok());
+        assert!(validate_endpoint_url("http://api.openai.com/v1").is_err());
+        assert!(validate_endpoint_url("").is_err());
+    }
+
+    #[test]
+    fn env_api_key_override_is_skipped_by_serialization() {
+        let cfg = PlayerAiConfig {
+            env_api_key_override: Some("ephemeral-secret-key".to_string()),
+            ..PlayerAiConfig::default()
+        };
+        assert_eq!(cfg.active_credential(), Some("ephemeral-secret-key"));
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(!serialized.contains("ephemeral-secret-key"));
     }
 }

@@ -1,10 +1,12 @@
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
+use bevy::ui::FocusPolicy;
 use bevy::window::{Ime, PrimaryWindow};
 use dream_core::auth::{
     save_player_config, save_subject_archive, AiBackendKind, AuthMethod, PlayerAiConfig,
 };
+use dream_core::blueprint::ChunkCoord;
 use dream_core::flaw::FlawCategory;
 use dream_core::logging::{log_event, redact_secret, LogLevel, MaintenanceLogger};
 use dream_core::narrative::{act_title, quick_rebuttals, EndingKind, Language, SubjectArchive};
@@ -14,10 +16,10 @@ use crate::app_state::{
     ActiveTextField, CommsOverlayState, GameSession, GameState, LogPanelState, LucidCameraState,
     SettingsTab, ToastNotice, TouchControls, TouchZoneKind,
 };
-use crate::audio::{play_sfx, ProceduralSfx};
+use crate::audio::ProceduralSfx;
 use crate::camera_tool::submit_pending_capture;
 use crate::font::UiFont;
-use crate::player::{reset_player_transform, PlayerRig, TouchZoneMarker};
+use crate::player::{reset_player_transform, MainCamera, PlayerRig, TouchZoneMarker};
 use crate::runtime_bridge::RuntimeBridge;
 use crate::world_render::DreamWorldEntity;
 
@@ -49,6 +51,7 @@ pub enum UiAction {
     FocusField(ActiveTextField),
     ClearFocusedField,
     ToggleVirtualKb,
+    VirtualShift,
     VirtualKey(char),
     VirtualBackspace,
     VirtualDone,
@@ -75,7 +78,7 @@ pub enum UiAction {
     CommitAdminAndWake,
 }
 
-/// Identifies dynamic text labels refreshed each frame.
+/// Identifies dynamic text labels refreshed with dirty-checking each frame.
 #[derive(Component, Clone, Copy)]
 pub enum DynamicLabel {
     TitleDifficulty,
@@ -109,12 +112,19 @@ pub enum DynamicLabel {
     CommsHeader,
     CommsAriaLast,
     CommsDraftText,
+    CommsSendBtn,
+    CommsCloseBtn,
     QuickRebuttal(usize),
     EndingNoteText,
+    AwakeningLiveFeed,
     LogHeader,
     LogBody,
+    LogTierBtn,
+    LogClearBtn,
     TouchSprintText,
     TouchCameraText,
+    VirtualKbKey(char),
+    VirtualShiftBtn,
 }
 
 #[derive(Component)]
@@ -156,6 +166,10 @@ pub struct VirtualKbRoot;
 #[derive(Component)]
 pub struct BedroomEpilogueCard;
 
+/// Modal backdrop containers that automatically top-align when `[KB]` opens so inputs stay visible!
+#[derive(Component)]
+pub struct KbShiftableContainer;
+
 #[derive(Component)]
 pub struct FieldButtonMarker(pub ActiveTextField);
 
@@ -166,6 +180,52 @@ fn tr<'a>(lang: Language, zh: &'a str, en: &'a str) -> &'a str {
     match lang {
         Language::Chinese => zh,
         Language::English => en,
+    }
+}
+
+fn shifted_virtual_key(ch: char) -> char {
+    match ch {
+        'a'..='z' => ch.to_ascii_uppercase(),
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '=',
+        '_' => '+',
+        ':' => '?',
+        '/' => '\\',
+        '.' => ',',
+        '@' => '~',
+        '?' => ';',
+        '=' => '[',
+        '&' => ']',
+        '%' => '{',
+        _ => ch,
+    }
+}
+
+fn set_text_if_changed(text: &mut Text, next: &str) {
+    if text.0 != next {
+        text.0.clear();
+        text.0.push_str(next);
+    }
+}
+
+fn set_display_if_changed(node: &mut Node, next: Display) {
+    if node.display != next {
+        node.display = next;
+    }
+}
+
+fn set_color_if_changed(dst: &mut Color, next: Color) {
+    if *dst != next {
+        *dst = next;
     }
 }
 
@@ -182,8 +242,8 @@ fn spawn_btn(
         Button,
         action,
         Node {
-            padding: UiRect::axes(Val::Px(13.0), Val::Px(7.0)),
-            margin: UiRect::all(Val::Px(3.0)),
+            padding: UiRect::axes(Val::Px(12.0), Val::Px(6.5)),
+            margin: UiRect::all(Val::Px(2.5)),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             border: UiRect::all(Val::Px(1.2)),
@@ -219,8 +279,8 @@ fn spawn_hud_top_btn(
             action,
             TouchZoneMarker(zone),
             Node {
-                padding: UiRect::axes(Val::Px(13.0), Val::Px(7.0)),
-                margin: UiRect::all(Val::Px(3.0)),
+                padding: UiRect::axes(Val::Px(11.0), Val::Px(6.0)),
+                margin: UiRect::all(Val::Px(2.0)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.2)),
@@ -232,7 +292,7 @@ fn spawn_hud_top_btn(
         .with_children(|p| {
             p.spawn((
                 Text::new(label),
-                font.style(13.0),
+                font.style(12.5),
                 TextColor(Color::srgb(0.95, 0.98, 0.99)),
             ));
         });
@@ -283,8 +343,8 @@ fn spawn_field_row(parent: &mut ChildBuilder, font: &UiFont, title: &str, field:
         });
 }
 
-/// Automatically scale the Bevy UI canvas so 360px-tall Android landscape phones, iPads, and
-/// 4K desktop displays all keep clean readable layout with ZERO clipping or overflow!
+/// Automatically scale the Bevy UI canvas across narrow phones, tablets, and 4K displays
+/// while safely skipping transient 0x0 Android pause/rotation frames.
 pub fn sync_responsive_ui_scale(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut ui_scale: ResMut<UiScale>,
@@ -292,47 +352,104 @@ pub fn sync_responsive_ui_scale(
     let Ok(win) = windows.get_single() else {
         return;
     };
-    let h = win.height().max(240.0);
-    let w = win.width().max(320.0);
-    let target = (h / 720.0).min(w / 1180.0).clamp(0.45, 1.30);
+    let h = win.height();
+    let w = win.width();
+    if w < 100.0 || h < 100.0 {
+        return;
+    }
+    let target = (h / 720.0).min(w / 1180.0).clamp(0.32, 1.30);
     if (ui_scale.0 - target).abs() > 0.01 {
         ui_scale.0 = target;
     }
 }
 
-/// Trigger OS IME (desktop Pinyin + iOS/Android soft keyboard) cleanly when a text field focuses.
+/// Trigger OS IME (desktop Pinyin + iOS/Android soft keyboard) cleanly when a text field focuses
+/// or is re-tapped (`ime_request_nonce`), and synchronize Android `GameTextInput` state!
 pub fn sync_mobile_ime(
     mut session: ResMut<GameSession>,
+    mut cam_state: ResMut<LucidCameraState>,
+    mut comms: ResMut<CommsOverlayState>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
-    if session.active_field == session.prev_active_field {
-        return;
-    }
-    session.prev_active_field = session.active_field;
-    session.ime_preedit.clear();
-    let active = session.active_field.is_some();
+    let focus_changed = session.active_field != session.prev_active_field
+        || session.ime_request_nonce != session.prev_ime_nonce;
 
-    if let Ok(mut win) = windows.get_single_mut() {
-        win.ime_enabled = active;
-        if active {
-            win.ime_position = Vec2::new(win.width() * 0.5, win.height() * 0.5);
-        }
-    }
+    if focus_changed {
+        session.prev_active_field = session.active_field;
+        session.prev_ime_nonce = session.ime_request_nonce;
+        session.ime_preedit.clear();
+        let active = session.active_field.is_some();
 
-    #[cfg(target_os = "android")]
-    {
-        if let Some(app) = bevy::window::ANDROID_APP.get() {
+        if let Ok(mut win) = windows.get_single_mut() {
+            win.ime_enabled = active;
             if active {
-                app.show_soft_input(false);
-            } else {
-                app.hide_soft_input(false);
+                win.ime_position = Vec2::new(win.width() * 0.5, win.height() * 0.45);
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            if let Some(app) = bevy::window::ANDROID_APP.get() {
+                if let Some(field) = session.active_field {
+                    let cur_text =
+                        active_field_mut(&mut session, &mut cam_state, &mut comms, field).clone();
+                    let mut st = app.text_input_state();
+                    let end = cur_text.len();
+                    st.text = cur_text.clone();
+                    st.selection.start = end;
+                    st.selection.end = end;
+                    st.compose_region = None;
+                    app.set_text_input_state(st);
+                    session.android_ime_prev_text = cur_text;
+                    app.show_soft_input(false);
+                } else {
+                    session.android_ime_prev_text.clear();
+                    app.hide_soft_input(false);
+                }
             }
         }
     }
+
+    // Two-way sync with Android GameActivity GameTextInput buffer (makes Gboard/Pinyin work cleanly!)
+    #[cfg(target_os = "android")]
+    {
+        if let (Some(field), Some(app)) =
+            (session.active_field, bevy::window::ANDROID_APP.get())
+        {
+            let st = app.text_input_state();
+            if st.text != session.android_ime_prev_text {
+                let sanitized: String = st
+                    .text
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(300)
+                    .collect();
+                *active_field_mut(&mut session, &mut cam_state, &mut comms, field) =
+                    sanitized.clone();
+                session.android_ime_prev_text = st.text;
+            } else {
+                let cur =
+                    active_field_mut(&mut session, &mut cam_state, &mut comms, field).clone();
+                if cur != session.android_ime_prev_text {
+                    let mut updated = st;
+                    let end = cur.len();
+                    updated.text = cur.clone();
+                    updated.selection.start = end;
+                    updated.selection.end = end;
+                    updated.compose_region = None;
+                    app.set_text_input_state(updated);
+                    session.android_ime_prev_text = cur;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    let _ = (&mut cam_state, &mut comms);
 }
 
 /// Spawn persistent overlays once on startup: Tiered Log Panel, A.R.I.A. Comms Reply Modal,
-/// and the Built-in Mobile Fallback Touch Keyboard (`[KB]`).
+/// and the Built-in Mobile Fallback Touch Keyboard (`[KB]` with SHIFT + full URL/API symbols).
 pub fn setup_persistent_overlays(
     mut commands: Commands,
     font: Res<UiFont>,
@@ -344,6 +461,7 @@ pub fn setup_persistent_overlays(
     commands
         .spawn((
             LogOverlayRoot,
+            FocusPolicy::Block,
             Node {
                 position_type: PositionType::Absolute,
                 right: Val::Px(14.0),
@@ -385,20 +503,20 @@ pub fn setup_persistent_overlays(
                         spawn_btn(
                             btns,
                             &font,
-                            "TIER",
+                            tr(lang, "级别", "TIER"),
                             UiAction::CycleLogFilter,
                             Color::srgb(0.14, 0.28, 0.34),
                             13.0,
-                            None,
+                            Some(DynamicLabel::LogTierBtn),
                         );
                         spawn_btn(
                             btns,
                             &font,
-                            "CLEAR",
+                            tr(lang, "清空", "CLEAR"),
                             UiAction::ClearLogs,
                             Color::srgb(0.32, 0.16, 0.18),
                             13.0,
-                            None,
+                            Some(DynamicLabel::LogClearBtn),
                         );
                         spawn_btn(
                             btns,
@@ -423,6 +541,8 @@ pub fn setup_persistent_overlays(
     commands
         .spawn((
             CommsOverlayRoot,
+            KbShiftableContainer,
+            FocusPolicy::Block,
             Node {
                 position_type: PositionType::Absolute,
                 width: Val::Percent(100.0),
@@ -440,9 +560,9 @@ pub fn setup_persistent_overlays(
                 Node {
                     width: Val::Px(680.0),
                     max_width: Val::Percent(94.0),
-                    padding: UiRect::all(Val::Px(18.0)),
+                    padding: UiRect::all(Val::Px(16.0)),
                     flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(8.0),
+                    row_gap: Val::Px(7.0),
                     border: UiRect::all(Val::Px(1.5)),
                     ..default()
                 },
@@ -519,7 +639,7 @@ pub fn setup_persistent_overlays(
                         UiAction::SendTalkBack,
                         Color::srgb(0.14, 0.50, 0.44),
                         14.0,
-                        None,
+                        Some(DynamicLabel::CommsSendBtn),
                     );
                     spawn_btn(
                         row,
@@ -537,35 +657,36 @@ pub fn setup_persistent_overlays(
                         UiAction::ToggleCommsOverlay,
                         Color::srgb(0.28, 0.20, 0.24),
                         14.0,
-                        None,
+                        Some(DynamicLabel::CommsCloseBtn),
                     );
                 });
             });
         });
 
-    // 3) Built-in Fallback Touch Keyboard (guaranteed input on any Android/iOS OEM ROM!)
+    // 3) Built-in Fallback Touch Keyboard (guaranteed full URL/API-key input on ANY ROM!)
     commands
         .spawn((
             VirtualKbRoot,
+            FocusPolicy::Block,
             Node {
                 position_type: PositionType::Absolute,
                 bottom: Val::Px(6.0),
-                left: Val::Percent(5.0),
-                width: Val::Percent(90.0),
-                padding: UiRect::all(Val::Px(8.0)),
+                left: Val::Percent(4.0),
+                width: Val::Percent(92.0),
+                padding: UiRect::all(Val::Px(7.0)),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
-                row_gap: Val::Px(4.0),
+                row_gap: Val::Px(3.0),
                 display: Display::None,
                 border: UiRect::all(Val::Px(1.5)),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.05, 0.07, 0.10, 0.96)),
+            BackgroundColor(Color::srgba(0.05, 0.07, 0.10, 0.97)),
             BorderColor(Color::srgb(0.45, 0.86, 0.92)),
             GlobalZIndex(95),
         ))
         .with_children(|kb| {
-            let rows = ["1234567890-_", "qwertyuiop:/", "asdfghjkl.@?", "zxcvbnm"];
+            let rows = ["1234567890-_", "qwertyuiop:/", "asdfghjkl.@?", "zxcvbnm=&%"];
             for row_chars in rows {
                 kb.spawn(Node {
                     flex_direction: FlexDirection::Row,
@@ -580,8 +701,8 @@ pub fn setup_persistent_overlays(
                             &ch.to_string(),
                             UiAction::VirtualKey(ch),
                             Color::srgb(0.15, 0.20, 0.26),
-                            14.0,
-                            None,
+                            13.5,
+                            Some(DynamicLabel::VirtualKbKey(ch)),
                         );
                     }
                 });
@@ -592,6 +713,15 @@ pub fn setup_persistent_overlays(
                 ..default()
             })
             .with_children(|r| {
+                spawn_btn(
+                    r,
+                    &font,
+                    "SHIFT",
+                    UiAction::VirtualShift,
+                    Color::srgb(0.22, 0.28, 0.36),
+                    13.0,
+                    Some(DynamicLabel::VirtualShiftBtn),
+                );
                 spawn_btn(
                     r,
                     &font,
@@ -770,17 +900,20 @@ fn build_title_ui(commands: &mut Commands, font: &UiFont, session: &GameSession)
         });
 }
 
-/// Clean 3-tab Minecraft-Bedrock-style Settings Screen (zero vertical overflow on phones!).
+/// Clean 3-tab Minecraft-Bedrock-style Settings Screen with isolated draft editing!
 pub fn spawn_settings_ui(mut commands: Commands, font: Res<UiFont>, session: Res<GameSession>) {
     build_settings_ui(&mut commands, &font, &session);
 }
 
 fn build_settings_ui(commands: &mut Commands, font: &UiFont, session: &GameSession) {
-    let lang = session.config.language;
+    let cfg = session.editing_config();
+    let lang = cfg.language;
     let tab = session.settings_tab;
     commands
         .spawn((
             StateScoped(GameState::Settings),
+            KbShiftableContainer,
+            FocusPolicy::Block,
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
@@ -795,7 +928,7 @@ fn build_settings_ui(commands: &mut Commands, font: &UiFont, session: &GameSessi
                 Node {
                     width: Val::Px(820.0),
                     max_width: Val::Percent(96.0),
-                    padding: UiRect::all(Val::Px(16.0)),
+                    padding: UiRect::all(Val::Px(15.0)),
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(6.0),
                     border: UiRect::all(Val::Px(1.5)),
@@ -946,6 +1079,7 @@ fn build_settings_ui(commands: &mut Commands, font: &UiFont, session: &GameSessi
 }
 
 fn spawn_settings_tab_ai(body: &mut ChildBuilder, font: &UiFont, session: &GameSession) {
+    let cfg = session.editing_config();
     body.spawn(Node {
         flex_direction: FlexDirection::Row,
         flex_wrap: FlexWrap::Wrap,
@@ -955,7 +1089,7 @@ fn spawn_settings_tab_ai(body: &mut ChildBuilder, font: &UiFont, session: &GameS
         spawn_btn(
             row,
             font,
-            &format!("Backend: {}", session.config.backend.label()),
+            &format!("Backend: {}", cfg.backend.label()),
             UiAction::CycleBackend,
             Color::srgb(0.16, 0.34, 0.42),
             13.0,
@@ -964,7 +1098,7 @@ fn spawn_settings_tab_ai(body: &mut ChildBuilder, font: &UiFont, session: &GameS
         spawn_btn(
             row,
             font,
-            &format!("Auth: {}", session.config.auth_method.label()),
+            &format!("Auth: {}", cfg.auth_method.label()),
             UiAction::ToggleAuthMethod,
             Color::srgb(0.18, 0.28, 0.38),
             13.0,
@@ -973,7 +1107,7 @@ fn spawn_settings_tab_ai(body: &mut ChildBuilder, font: &UiFont, session: &GameS
         spawn_btn(
             row,
             font,
-            if session.config.vision_enabled {
+            if cfg.vision_enabled {
                 "Vision: ON"
             } else {
                 "Vision: OFF"
@@ -985,7 +1119,7 @@ fn spawn_settings_tab_ai(body: &mut ChildBuilder, font: &UiFont, session: &GameS
         );
     });
 
-    if session.config.auth_method == AuthMethod::ApiKey {
+    if cfg.auth_method == AuthMethod::ApiKey {
         body.spawn(Node {
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Wrap,
@@ -1023,7 +1157,7 @@ fn spawn_settings_tab_ai(body: &mut ChildBuilder, font: &UiFont, session: &GameS
             spawn_btn(
                 row,
                 font,
-                &format!("Preset: {}", session.config.oauth.preset.label()),
+                &format!("Preset: {}", cfg.oauth.preset.label()),
                 UiAction::CycleOAuthPreset,
                 Color::srgb(0.22, 0.30, 0.44),
                 13.0,
@@ -1078,7 +1212,8 @@ fn spawn_settings_tab_ai(body: &mut ChildBuilder, font: &UiFont, session: &GameS
 }
 
 fn spawn_settings_tab_controls(body: &mut ChildBuilder, font: &UiFont, session: &GameSession) {
-    let lang = session.config.language;
+    let cfg = session.editing_config();
+    let lang = cfg.language;
     body.spawn((
         Text::new(tr(
             lang,
@@ -1098,7 +1233,7 @@ fn spawn_settings_tab_controls(body: &mut ChildBuilder, font: &UiFont, session: 
         spawn_btn(
             row,
             font,
-            &format!("Scheme: {}", session.config.touch.scheme.label(lang)),
+            &format!("Scheme: {}", cfg.touch.scheme.label(lang)),
             UiAction::ToggleTouchScheme,
             Color::srgb(0.16, 0.38, 0.48),
             14.0,
@@ -1124,7 +1259,6 @@ fn spawn_settings_tab_controls(body: &mut ChildBuilder, font: &UiFont, session: 
         );
     });
 
-    // Steppers for Touch Scale, Touch Sensitivity, Mouse Sensitivity
     for (lbl_dyn, minus, plus) in [
         (
             DynamicLabel::SettingsTouchScale,
@@ -1178,7 +1312,8 @@ fn spawn_settings_tab_controls(body: &mut ChildBuilder, font: &UiFont, session: 
 }
 
 fn spawn_settings_tab_game(body: &mut ChildBuilder, font: &UiFont, session: &GameSession) {
-    let lang = session.config.language;
+    let cfg = session.editing_config();
+    let lang = cfg.language;
     body.spawn(Node {
         flex_direction: FlexDirection::Row,
         flex_wrap: FlexWrap::Wrap,
@@ -1188,7 +1323,7 @@ fn spawn_settings_tab_game(body: &mut ChildBuilder, font: &UiFont, session: &Gam
         spawn_btn(
             row,
             font,
-            &format!("DIFFICULTY: {}", session.config.difficulty.label()),
+            &format!("DIFFICULTY: {}", cfg.difficulty.label()),
             UiAction::CycleDifficulty,
             Color::srgb(0.16, 0.34, 0.42),
             14.0,
@@ -1197,7 +1332,7 @@ fn spawn_settings_tab_game(body: &mut ChildBuilder, font: &UiFont, session: &Gam
         spawn_btn(
             row,
             font,
-            &format!("LOG TIER: {}", session.config.log_level.label()),
+            &format!("LOG TIER: {}", cfg.log_level.label()),
             UiAction::CycleLogTier,
             Color::srgb(0.16, 0.26, 0.32),
             14.0,
@@ -1251,7 +1386,7 @@ pub fn spawn_bedroom_hud(
     );
 }
 
-/// Clean Minecraft-Bedrock-inspired gameplay HUD with zero overlapping elements & true multi-touch zones.
+/// Clean Minecraft-Bedrock-inspired gameplay HUD with Safe Area insets, zero overlaps & 8-way multi-touch!
 fn spawn_shared_hud(
     commands: &mut Commands,
     font: &UiFont,
@@ -1262,6 +1397,12 @@ fn spawn_shared_hud(
     let lang = session.config.language;
     let touch_cfg = &session.config.touch;
     let btn_scale = touch_cfg.button_scale.clamp(0.75, 1.35);
+
+    // Safe Area margins clear Pixel/iPhone punch-hole cutouts, notches & bottom gesture bars!
+    let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
+    let safe_x = if is_mobile { 32.0 } else { 12.0 };
+    let safe_top = if is_mobile { 12.0 } else { 10.0 };
+    let safe_bottom = if is_mobile { 26.0 } else { 18.0 };
 
     commands
         .spawn((
@@ -1323,34 +1464,36 @@ fn spawn_shared_hud(
             root.spawn((
                 Node {
                     position_type: PositionType::Absolute,
-                    top: Val::Px(10.0),
-                    left: Val::Px(10.0),
-                    padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
+                    top: Val::Px(safe_top),
+                    left: Val::Px(safe_x),
+                    max_width: Val::Percent(32.0),
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(3.0),
                     border: UiRect::all(Val::Px(1.0)),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.05, 0.08, 0.11, 0.68)),
+                BackgroundColor(Color::srgba(0.05, 0.08, 0.11, 0.70)),
                 BorderColor(Color::srgba(0.65, 0.85, 0.92, 0.28)),
             ))
             .with_children(|box_node| {
                 box_node.spawn((
                     Text::new(""),
-                    font.style(14.0),
+                    font.style(13.5),
                     TextColor(Color::srgb(0.92, 0.98, 1.0)),
                     DynamicLabel::HudActAndStats,
                 ));
                 box_node.spawn((
                     Text::new("STAMINA 100% | 68 BPM"),
-                    font.style(12.0),
+                    font.style(11.5),
                     TextColor(Color::srgb(0.64, 0.92, 0.96)),
                     DynamicLabel::HudStaminaText,
                 ));
                 box_node
                     .spawn((
                         Node {
-                            width: Val::Px(210.0),
+                            width: Val::Px(195.0),
+                            max_width: Val::Percent(100.0),
                             height: Val::Px(7.0),
                             ..default()
                         },
@@ -1375,13 +1518,13 @@ fn spawn_shared_hud(
                 ));
             });
 
-            // Minecraft Bedrock-style TOP-CENTER compact icon bar (never collides with thumbs!)
+            // Minecraft Bedrock-style TOP-CENTER compact icon bar (strictly clear of left pill & thumbs!)
             root.spawn((
                 Node {
                     position_type: PositionType::Absolute,
-                    top: Val::Px(8.0),
-                    left: Val::Percent(36.0),
-                    width: Val::Percent(28.0),
+                    top: Val::Px(safe_top),
+                    left: Val::Percent(37.0),
+                    width: Val::Percent(26.0),
                     justify_content: JustifyContent::Center,
                     flex_direction: FlexDirection::Row,
                     column_gap: Val::Px(4.0),
@@ -1416,15 +1559,15 @@ fn spawn_shared_hud(
                 );
             });
 
-            // SOMNA-LABS A.R.I.A. Intercom Subtitle Strip (top-center below icon bar)
+            // SOMNA-LABS A.R.I.A. Intercom Subtitle Strip (positioned cleanly clear of top-left pill!)
             root.spawn((
                 IntercomBannerRoot,
                 Node {
                     position_type: PositionType::Absolute,
-                    top: Val::Px(48.0),
-                    left: Val::Percent(22.0),
+                    top: Val::Px(safe_top + 44.0),
+                    left: Val::Percent(36.0),
                     width: Val::Percent(56.0),
-                    padding: UiRect::axes(Val::Px(14.0), Val::Px(8.0)),
+                    padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(3.0),
                     border: UiRect::all(Val::Px(1.2)),
@@ -1449,7 +1592,7 @@ fn spawn_shared_hud(
                     ));
                     hdr.spawn((
                         Node {
-                            width: Val::Px(110.0),
+                            width: Val::Px(105.0),
                             height: Val::Px(6.0),
                             ..default()
                         },
@@ -1469,21 +1612,21 @@ fn spawn_shared_hud(
                 });
                 ic.spawn((
                     Text::new(""),
-                    font.style(13.5),
+                    font.style(13.0),
                     TextColor(Color::srgb(0.94, 0.97, 0.99)),
                     DynamicLabel::IntercomBody,
                 ));
             });
 
-            // Lucid Camera Viewfinder overlay (only when camera raised)
+            // Lucid Camera Viewfinder overlay (only when camera raised; clear of intercom & toast!)
             root.spawn((
                 ViewfinderRoot,
                 Node {
                     position_type: PositionType::Absolute,
-                    left: Val::Percent(14.0),
-                    top: Val::Percent(16.0),
-                    width: Val::Percent(72.0),
-                    height: Val::Percent(66.0),
+                    left: Val::Percent(20.0),
+                    top: Val::Px(124.0),
+                    bottom: Val::Px(66.0),
+                    width: Val::Percent(60.0),
                     border: UiRect::all(Val::Px(2.0)),
                     flex_direction: FlexDirection::Column,
                     justify_content: JustifyContent::SpaceBetween,
@@ -1543,7 +1686,7 @@ fn spawn_shared_hud(
             root.spawn((
                 Node {
                     position_type: PositionType::Absolute,
-                    bottom: Val::Px(14.0),
+                    bottom: Val::Px(safe_bottom - 8.0),
                     left: Val::Percent(22.0),
                     width: Val::Percent(56.0),
                     justify_content: JustifyContent::Center,
@@ -1555,16 +1698,17 @@ fn spawn_shared_hud(
             .with_children(|t| {
                 t.spawn((
                     Text::new(""),
-                    font.style(14.0),
+                    font.style(13.5),
                     TextColor(Color::srgb(0.95, 0.98, 1.0)),
                     DynamicLabel::HudToast,
                 ));
             });
 
-            // Bedroom hidden 6th flaw epilogue modal (hidden until 6th flaw photographed!)
+            // Bedroom hidden 6th flaw epilogue modal (blocks click-through via FocusPolicy::Block!)
             if scope == GameState::Bedroom {
                 root.spawn((
                     BedroomEpilogueCard,
+                    FocusPolicy::Block,
                     Node {
                         position_type: PositionType::Absolute,
                         top: Val::Percent(28.0),
@@ -1620,7 +1764,7 @@ fn spawn_shared_hud(
                 });
             }
 
-            // Minecraft Bedrock-style Multi-Touch HUD (Customizable Scheme + Left-Handed + Scale!)
+            // Minecraft Bedrock-style Multi-Touch HUD (Safe Area aware + 8-Way D-Pad + Left-Handed!)
             let left_handed = touch_cfg.left_handed;
             let is_dpad = touch_cfg.scheme == dream_core::auth::TouchControlScheme::DPad;
             let pad_size = 152.0 * btn_scale;
@@ -1647,13 +1791,13 @@ fn spawn_shared_hud(
                 // Movement Pad container (left by default, right if left-handed!)
                 let mut move_node = Node {
                     position_type: PositionType::Absolute,
-                    bottom: Val::Px(22.0),
+                    bottom: Val::Px(safe_bottom),
                     ..default()
                 };
                 if left_handed {
-                    move_node.right = Val::Px(24.0);
+                    move_node.right = Val::Px(safe_x + 8.0);
                 } else {
-                    move_node.left = Val::Px(24.0);
+                    move_node.left = Val::Px(safe_x + 8.0);
                 }
 
                 th.spawn(move_node).with_children(|mp| {
@@ -1695,55 +1839,62 @@ fn spawn_shared_hud(
                             });
                         });
                     } else {
-                        // Classic Minecraft Bedrock 3x3 Translucent D-Pad (with center RUN!)
+                        // Classic Minecraft Bedrock 3x3 8-Way Translucent D-Pad (with center RUN!)
                         mp.spawn(Node {
                             flex_direction: FlexDirection::Column,
                             row_gap: Val::Px(4.0),
                             ..default()
                         })
                         .with_children(|grid| {
-                            let dpad_cell =
-                                |row: &mut ChildBuilder, lbl: &str, zone: Option<TouchZoneKind>| {
-                                    let mut c = row.spawn((
-                                        Node {
-                                            width: Val::Px(dpad_btn),
-                                            height: Val::Px(dpad_btn),
-                                            justify_content: JustifyContent::Center,
-                                            align_items: AlignItems::Center,
-                                            border: UiRect::all(Val::Px(if zone.is_some() {
-                                                1.5
-                                            } else {
-                                                0.0
-                                            })),
-                                            ..default()
-                                        },
-                                        BackgroundColor(if zone.is_some() {
-                                            Color::srgba(0.10, 0.14, 0.18, 0.52)
-                                        } else {
-                                            Color::NONE
-                                        }),
-                                        BorderColor(Color::srgba(0.88, 0.96, 1.0, 0.45)),
-                                    ));
-                                    if let Some(z) = zone {
-                                        c.insert(TouchZoneMarker(z));
-                                        c.with_children(|t| {
-                                            t.spawn((
-                                                Text::new(lbl),
-                                                font.style(16.0),
-                                                TextColor(Color::srgba(0.95, 0.99, 1.0, 0.90)),
-                                            ));
-                                        });
-                                    }
+                            let dpad_cell = |row: &mut ChildBuilder,
+                                             lbl: &str,
+                                             zone: TouchZoneKind,
+                                             diagonal: bool| {
+                                let bg = if diagonal {
+                                    Color::srgba(0.10, 0.14, 0.18, 0.28)
+                                } else {
+                                    Color::srgba(0.10, 0.14, 0.18, 0.54)
                                 };
+                                let border_col = if diagonal {
+                                    Color::srgba(0.88, 0.96, 1.0, 0.22)
+                                } else {
+                                    Color::srgba(0.88, 0.96, 1.0, 0.48)
+                                };
+                                row.spawn((
+                                    TouchZoneMarker(zone),
+                                    Node {
+                                        width: Val::Px(dpad_btn),
+                                        height: Val::Px(dpad_btn),
+                                        justify_content: JustifyContent::Center,
+                                        align_items: AlignItems::Center,
+                                        border: UiRect::all(Val::Px(1.4)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(bg),
+                                    BorderColor(border_col),
+                                ))
+                                .with_children(|t| {
+                                    t.spawn((
+                                        Text::new(lbl),
+                                        font.style(if diagonal { 13.0 } else { 16.0 }),
+                                        TextColor(Color::srgba(
+                                            0.95,
+                                            0.99,
+                                            1.0,
+                                            if diagonal { 0.55 } else { 0.92 },
+                                        )),
+                                    ));
+                                });
+                            };
                             grid.spawn(Node {
                                 flex_direction: FlexDirection::Row,
                                 column_gap: Val::Px(4.0),
                                 ..default()
                             })
                             .with_children(|r| {
-                                dpad_cell(r, "", None);
-                                dpad_cell(r, "▲", Some(TouchZoneKind::DPadUp));
-                                dpad_cell(r, "", None);
+                                dpad_cell(r, "↖", TouchZoneKind::DPadUpLeft, true);
+                                dpad_cell(r, "▲", TouchZoneKind::DPadUp, false);
+                                dpad_cell(r, "↗", TouchZoneKind::DPadUpRight, true);
                             });
                             grid.spawn(Node {
                                 flex_direction: FlexDirection::Row,
@@ -1751,9 +1902,9 @@ fn spawn_shared_hud(
                                 ..default()
                             })
                             .with_children(|r| {
-                                dpad_cell(r, "◀", Some(TouchZoneKind::DPadLeft));
-                                dpad_cell(r, "RUN", Some(TouchZoneKind::DPadSprint));
-                                dpad_cell(r, "▶", Some(TouchZoneKind::DPadRight));
+                                dpad_cell(r, "◀", TouchZoneKind::DPadLeft, false);
+                                dpad_cell(r, "RUN", TouchZoneKind::DPadSprint, false);
+                                dpad_cell(r, "▶", TouchZoneKind::DPadRight, false);
                             });
                             grid.spawn(Node {
                                 flex_direction: FlexDirection::Row,
@@ -1761,9 +1912,9 @@ fn spawn_shared_hud(
                                 ..default()
                             })
                             .with_children(|r| {
-                                dpad_cell(r, "", None);
-                                dpad_cell(r, "▼", Some(TouchZoneKind::DPadDown));
-                                dpad_cell(r, "", None);
+                                dpad_cell(r, "↙", TouchZoneKind::DPadDownLeft, true);
+                                dpad_cell(r, "▼", TouchZoneKind::DPadDown, false);
+                                dpad_cell(r, "↘", TouchZoneKind::DPadDownRight, true);
                             });
                         });
                     }
@@ -1772,17 +1923,17 @@ fn spawn_shared_hud(
                 // Right-side Multi-Touch Action Cluster (swaps to left if left-handed!)
                 let mut act_node = Node {
                     position_type: PositionType::Absolute,
-                    bottom: Val::Px(22.0),
+                    bottom: Val::Px(safe_bottom),
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::FlexEnd,
                     row_gap: Val::Px(8.0),
                     ..default()
                 };
                 if left_handed {
-                    act_node.left = Val::Px(24.0);
+                    act_node.left = Val::Px(safe_x + 8.0);
                     act_node.align_items = AlignItems::FlexStart;
                 } else {
-                    act_node.right = Val::Px(24.0);
+                    act_node.right = Val::Px(safe_x + 8.0);
                 }
 
                 th.spawn(act_node).with_children(|col| {
@@ -1854,20 +2005,23 @@ pub fn spawn_judging_modal(
         .pending_capture
         .as_ref()
         .map(|s| {
-            let kind = s
-                .prop_kind
-                .map(|k| k.label())
-                .unwrap_or("Dream Frontier / Terrain");
+            let kind = s.prop_kind.map(|k| k.label()).unwrap_or(tr(
+                lang,
+                "梦境未编织边界",
+                "Dream Frontier / Terrain",
+            ));
             match &s.prop_text {
                 Some(t) => format!("{kind} — \"{t}\""),
                 None => format!("{kind} ({:?})", s.chunk_state),
             }
         })
-        .unwrap_or_else(|| "Captured frame".to_string());
+        .unwrap_or_else(|| tr(lang, "已拍摄画面", "Captured frame").to_string());
 
     commands
         .spawn((
             StateScoped(GameState::Judging),
+            KbShiftableContainer,
+            FocusPolicy::Block,
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
@@ -1882,7 +2036,7 @@ pub fn spawn_judging_modal(
                 Node {
                     width: Val::Px(640.0),
                     max_width: Val::Percent(94.0),
-                    padding: UiRect::all(Val::Px(18.0)),
+                    padding: UiRect::all(Val::Px(16.0)),
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(7.0),
                     border: UiRect::all(Val::Px(1.5)),
@@ -2049,8 +2203,8 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
         (EndingKind::VoidBreach, Language::Chinese) => (
             "结局 ③ 越界强醒 —— 你跑赢了做梦者！".to_string(),
             format!(
-                "你在 {:.1} 秒内直接冲破了 AI 尚未渲染的内存边界！\nA.R.I.A. 最后断线前喊道：{}",
-                session.progress.elapsed_secs, session.narrative.current_broadcast
+                "你在 {:.1} 秒内直接冲破了 AI 尚未渲染的内存边界！",
+                session.progress.elapsed_secs
             ),
             Color::srgb(0.95, 0.38, 0.48),
             Color::srgba(0.88, 0.94, 0.98, 0.82),
@@ -2058,8 +2212,8 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
         (EndingKind::VoidBreach, Language::English) => (
             "ENDING III — VOID BREACH: YOU OUTRAN THE DREAMER!".to_string(),
             format!(
-                "You sprinted straight past unallocated memory in {:.1}s!\nLast A.R.I.A. feed: {}",
-                session.progress.elapsed_secs, session.narrative.current_broadcast
+                "You sprinted straight past unallocated memory in {:.1}s!",
+                session.progress.elapsed_secs
             ),
             Color::srgb(0.95, 0.38, 0.48),
             Color::srgba(0.88, 0.94, 0.98, 0.82),
@@ -2087,6 +2241,8 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
     commands
         .spawn((
             StateScoped(GameState::Awakening),
+            KbShiftableContainer,
+            FocusPolicy::Block,
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
@@ -2101,10 +2257,10 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
                 Node {
                     width: Val::Px(780.0),
                     max_width: Val::Percent(95.0),
-                    padding: UiRect::all(Val::Px(20.0)),
+                    padding: UiRect::all(Val::Px(16.0)),
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::Center,
-                    row_gap: Val::Px(8.0),
+                    row_gap: Val::Px(6.0),
                     border: UiRect::all(Val::Px(2.0)),
                     ..default()
                 },
@@ -2114,21 +2270,27 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
             .with_children(|card| {
                 card.spawn((
                     Text::new(heading),
-                    font.style(22.0),
+                    font.style(20.0),
                     TextColor(Color::srgb(0.95, 0.99, 1.0)),
                 ));
                 card.spawn((
                     Text::new(subtitle),
-                    font.style(13.5),
+                    font.style(13.0),
                     TextColor(Color::srgb(0.78, 0.88, 0.92)),
                 ));
+                card.spawn((
+                    Text::new(format!("A.R.I.A.: {}", session.narrative.current_broadcast)),
+                    font.style(12.0),
+                    TextColor(Color::srgb(0.58, 0.90, 0.96)),
+                    DynamicLabel::AwakeningLiveFeed,
+                ));
 
-                // Evidence list (for 5-flaw endings)
+                // Compact evidence dossier (fits all 5 rows comfortably on phone landscape!)
                 if !session.progress.evidences.is_empty() {
                     card.spawn(Node {
                         flex_direction: FlexDirection::Column,
                         width: Val::Percent(100.0),
-                        row_gap: Val::Px(4.0),
+                        row_gap: Val::Px(3.0),
                         ..default()
                     })
                     .with_children(|list| {
@@ -2136,7 +2298,7 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
                             let badge = if ev.judged_by_ai { "[AI]" } else { "[CAM]" };
                             list.spawn((
                                 Node {
-                                    padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                                    padding: UiRect::axes(Val::Px(7.0), Val::Px(3.5)),
                                     border: UiRect::all(Val::Px(1.0)),
                                     ..default()
                                 },
@@ -2153,7 +2315,7 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
                                         ev.category.label_lang(lang),
                                         ev.dream_comment
                                     )),
-                                    font.style(12.5),
+                                    font.style(11.5),
                                     TextColor(Color::srgb(0.92, 0.96, 0.98)),
                                 ));
                             });
@@ -2172,8 +2334,8 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
                         FieldButtonMarker(ActiveTextField::EndingNoteInput),
                         Node {
                             width: Val::Percent(100.0),
-                            min_height: Val::Px(36.0),
-                            padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                            min_height: Val::Px(34.0),
+                            padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
                             align_items: AlignItems::Center,
                             border: UiRect::all(Val::Px(1.5)),
                             ..default()
@@ -2184,7 +2346,7 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
                     .with_children(|b| {
                         b.spawn((
                             Text::new(""),
-                            font.style(14.0),
+                            font.style(13.5),
                             TextColor(Color::srgb(0.98, 0.94, 0.72)),
                             DynamicLabel::EndingNoteText,
                         ));
@@ -2193,83 +2355,100 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
 
                 card.spawn(Node {
                     flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px(10.0),
+                    flex_wrap: FlexWrap::Wrap,
+                    justify_content: JustifyContent::Center,
+                    column_gap: Val::Px(8.0),
                     margin: UiRect::top(Val::Px(4.0)),
                     ..default()
                 })
-                .with_children(|row| match ending {
-                    EndingKind::DeepAssimilation => {
-                        spawn_btn(
-                            row,
-                            &font,
-                            &format!(
-                                "{} #{next_subj:03}",
-                                tr(lang, "写入墙角涂鸦并以新受试者苏醒", "ARCHIVE & WAKE AS")
-                            ),
-                            UiAction::CommitArchiveAndRestart,
-                            Color::srgb(0.68, 0.18, 0.24),
-                            14.0,
-                            None,
-                        );
-                        spawn_btn(
-                            row,
-                            &font,
-                            "KB",
-                            UiAction::ToggleVirtualKb,
-                            Color::srgb(0.20, 0.28, 0.36),
-                            14.0,
-                            None,
-                        );
+                .with_children(|row| {
+                    match ending {
+                        EndingKind::DeepAssimilation => {
+                            spawn_btn(
+                                row,
+                                &font,
+                                &format!(
+                                    "{} #{next_subj:03}",
+                                    tr(
+                                        lang,
+                                        "写入墙角涂鸦并以新受试者苏醒",
+                                        "ARCHIVE & WAKE AS"
+                                    )
+                                ),
+                                UiAction::CommitArchiveAndRestart,
+                                Color::srgb(0.68, 0.18, 0.24),
+                                13.5,
+                                None,
+                            );
+                            spawn_btn(
+                                row,
+                                &font,
+                                "KB",
+                                UiAction::ToggleVirtualKb,
+                                Color::srgb(0.20, 0.28, 0.36),
+                                13.5,
+                                None,
+                            );
+                        }
+                        EndingKind::FacilityTakeover => {
+                            spawn_btn(
+                                row,
+                                &font,
+                                tr(lang, "写入管理员留言并睁眼", "BROADCAST & WAKE UP"),
+                                UiAction::CommitAdminAndWake,
+                                Color::srgb(0.72, 0.54, 0.14),
+                                13.5,
+                                None,
+                            );
+                            spawn_btn(
+                                row,
+                                &font,
+                                "KB",
+                                UiAction::ToggleVirtualKb,
+                                Color::srgb(0.20, 0.28, 0.36),
+                                13.5,
+                                None,
+                            );
+                            spawn_btn(
+                                row,
+                                &font,
+                                tr(lang, "新周期测试", "NEW CYCLE"),
+                                UiAction::CommitArchiveAndRestart,
+                                Color::srgb(0.18, 0.28, 0.36),
+                                13.5,
+                                None,
+                            );
+                        }
+                        _ => {
+                            spawn_btn(
+                                row,
+                                &font,
+                                tr(lang, "睁开眼睛（醒来）", "OPEN YOUR EYES (WAKE UP)"),
+                                UiAction::EnterBedroom,
+                                Color::srgb(0.16, 0.54, 0.48),
+                                14.5,
+                                None,
+                            );
+                            spawn_btn(
+                                row,
+                                &font,
+                                tr(lang, "再次入梦", "DREAM AGAIN"),
+                                UiAction::DreamAgain,
+                                Color::srgb(0.20, 0.26, 0.34),
+                                14.5,
+                                None,
+                            );
+                        }
                     }
-                    EndingKind::FacilityTakeover => {
-                        spawn_btn(
-                            row,
-                            &font,
-                            tr(lang, "写入管理员留言并睁眼", "BROADCAST & WAKE UP"),
-                            UiAction::CommitAdminAndWake,
-                            Color::srgb(0.72, 0.54, 0.14),
-                            14.0,
-                            None,
-                        );
-                        spawn_btn(
-                            row,
-                            &font,
-                            "KB",
-                            UiAction::ToggleVirtualKb,
-                            Color::srgb(0.20, 0.28, 0.36),
-                            14.0,
-                            None,
-                        );
-                        spawn_btn(
-                            row,
-                            &font,
-                            tr(lang, "新周期测试", "NEW CYCLE"),
-                            UiAction::CommitArchiveAndRestart,
-                            Color::srgb(0.18, 0.28, 0.36),
-                            14.0,
-                            None,
-                        );
-                    }
-                    _ => {
-                        spawn_btn(
-                            row,
-                            &font,
-                            tr(lang, "睁开眼睛（醒来）", "OPEN YOUR EYES (WAKE UP)"),
-                            UiAction::EnterBedroom,
-                            Color::srgb(0.16, 0.54, 0.48),
-                            15.0,
-                            None,
-                        );
-                        spawn_btn(
-                            row,
-                            &font,
-                            tr(lang, "再次入梦", "DREAM AGAIN"),
-                            UiAction::DreamAgain,
-                            Color::srgb(0.20, 0.26, 0.34),
-                            15.0,
-                            None,
-                        );
-                    }
+                    spawn_btn(
+                        row,
+                        &font,
+                        tr(lang, "返回主菜单", "MAIN MENU"),
+                        UiAction::BackToTitle,
+                        Color::srgb(0.22, 0.24, 0.28),
+                        13.5,
+                        None,
+                    );
                 });
             });
         });
@@ -2282,13 +2461,15 @@ fn active_field_mut<'a>(
     field: ActiveTextField,
 ) -> &'a mut String {
     match field {
-        ActiveTextField::BaseUrl => &mut session.config.base_url,
-        ActiveTextField::Model => &mut session.config.model,
-        ActiveTextField::ApiKey => &mut session.config.api_key,
-        ActiveTextField::OAuthClientId => &mut session.config.oauth.client_id,
-        ActiveTextField::OAuthClientSecret => &mut session.config.oauth.client_secret,
-        ActiveTextField::OAuthAuthUrl => &mut session.config.oauth.auth_url,
-        ActiveTextField::OAuthTokenUrl => &mut session.config.oauth.token_url,
+        ActiveTextField::BaseUrl => &mut session.editing_config_mut().base_url,
+        ActiveTextField::Model => &mut session.editing_config_mut().model,
+        ActiveTextField::ApiKey => &mut session.editing_config_mut().api_key,
+        ActiveTextField::OAuthClientId => &mut session.editing_config_mut().oauth.client_id,
+        ActiveTextField::OAuthClientSecret => {
+            &mut session.editing_config_mut().oauth.client_secret
+        }
+        ActiveTextField::OAuthAuthUrl => &mut session.editing_config_mut().oauth.auth_url,
+        ActiveTextField::OAuthTokenUrl => &mut session.editing_config_mut().oauth.token_url,
         ActiveTextField::OAuthManualCode => &mut session.oauth_manual_code,
         ActiveTextField::JudgeReason => &mut cam_state.reason_input,
         ActiveTextField::TalkBackInput => &mut comms.draft,
@@ -2296,20 +2477,49 @@ fn active_field_mut<'a>(
     }
 }
 
-/// Handle global hotkeys (`F3`, `T`, `Esc`), OS IME (`Ime::Commit`/`Preedit` for Chinese &
-/// mobile soft keyboards!), and hardware `KeyboardInput`.
+fn default_field_for_context(
+    state: GameState,
+    comms_open: bool,
+    session: &GameSession,
+) -> Option<ActiveTextField> {
+    if comms_open {
+        return Some(ActiveTextField::TalkBackInput);
+    }
+    match state {
+        GameState::Settings => {
+            if session.editing_config().auth_method == AuthMethod::ApiKey {
+                Some(ActiveTextField::ApiKey)
+            } else {
+                Some(ActiveTextField::OAuthClientId)
+            }
+        }
+        GameState::Judging => Some(ActiveTextField::JudgeReason),
+        GameState::Awakening => Some(ActiveTextField::EndingNoteInput),
+        _ => None,
+    }
+}
+
+/// Handle global hotkeys (`F3`, `T`, `Esc`, `Enter`), OS IME (`Ime::Commit`/`Preedit` without
+/// double-typing!), and hardware `KeyboardInput`.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_ui_keyboard_and_ime(
+    mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mut kb_events: EventReader<KeyboardInput>,
     mut ime_events: EventReader<Ime>,
     state: Res<State<GameState>>,
-    mut log_panel: ResMut<LogPanelState>,
-    mut comms: ResMut<CommsOverlayState>,
-    mut touch: ResMut<TouchControls>,
     mut next_state: ResMut<NextState<GameState>>,
-    mut session: ResMut<GameSession>,
-    mut cam_state: ResMut<LucidCameraState>,
+    (mut session, mut cam_state, mut comms, mut log_panel, mut touch, mut toast): (
+        ResMut<GameSession>,
+        ResMut<LucidCameraState>,
+        ResMut<CommsOverlayState>,
+        ResMut<LogPanelState>,
+        ResMut<TouchControls>,
+        ResMut<ToastNotice>,
+    ),
+    (sfx, bridge): (Res<ProceduralSfx>, Res<RuntimeBridge>),
+    rig_q: Query<(&PlayerRig, &Transform)>,
+    mut cam_fog_q: Query<&mut DistanceFog, With<MainCamera>>,
 ) {
     // Handle multi-touch top-bar taps cleanly!
     if touch.pending_log_tap {
@@ -2319,18 +2529,22 @@ pub fn handle_ui_keyboard_and_ime(
     if touch.pending_comms_tap {
         touch.pending_comms_tap = false;
         comms.open = !comms.open;
-        session.active_field = if comms.open {
-            Some(ActiveTextField::TalkBackInput)
+        if comms.open {
+            session.focus_field(ActiveTextField::TalkBackInput);
         } else {
-            None
-        };
+            session.active_field = None;
+            session.show_virtual_kb = false;
+        }
     }
     if touch.pending_menu_tap {
         touch.pending_menu_tap = false;
-        comms.open = false;
-        session.active_field = None;
-        cam_state.raised = false;
-        next_state.set(GameState::Title);
+        return_to_title_cleanly(
+            &mut session,
+            &mut cam_state,
+            &mut comms,
+            &mut next_state,
+            &mut cam_fog_q,
+        );
     }
 
     if keys.just_pressed(KeyCode::F3) {
@@ -2344,7 +2558,7 @@ pub fn handle_ui_keyboard_and_ime(
     {
         comms.open = !comms.open;
         if comms.open {
-            session.active_field = Some(ActiveTextField::TalkBackInput);
+            session.focus_field(ActiveTextField::TalkBackInput);
         }
         kb_events.clear();
         ime_events.clear();
@@ -2358,10 +2572,12 @@ pub fn handle_ui_keyboard_and_ime(
     };
 
     // 1) Process OS IME events (Chinese Pinyin on Desktop + Android/iOS soft keyboards!)
+    let mut ime_committed_this_frame = false;
     for ime in ime_events.read() {
         match ime {
             Ime::Commit { value, .. } => {
                 session.ime_preedit.clear();
+                ime_committed_this_frame = true;
                 let target = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
                 if target.len() + value.len() < 320 {
                     target.push_str(value);
@@ -2374,13 +2590,14 @@ pub fn handle_ui_keyboard_and_ime(
         }
     }
 
-    // 2) Process direct hardware/soft Key events
+    // 2) Process direct hardware/soft Key events (suppress duplicate chars during active IME!)
+    let suppress_text_keys = ime_committed_this_frame || !session.ime_preedit.is_empty();
     for ev in kb_events.read() {
         if ev.state != ButtonState::Pressed {
             continue;
         }
         match &ev.logical_key {
-            Key::Character(s) => {
+            Key::Character(s) if !suppress_text_keys => {
                 if !s.chars().any(|c| c.is_control()) {
                     let target = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
                     if target.len() < 300 {
@@ -2388,15 +2605,49 @@ pub fn handle_ui_keyboard_and_ime(
                     }
                 }
             }
-            Key::Space => {
+            Key::Space if !suppress_text_keys => {
                 let target = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
                 if target.len() < 300 {
                     target.push(' ');
                 }
             }
-            Key::Backspace => {
+            Key::Backspace if session.ime_preedit.is_empty() => {
                 let target = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
                 target.pop();
+            }
+            Key::Enter if !suppress_text_keys => {
+                if field == ActiveTextField::TalkBackInput && comms.open {
+                    let msg = comms.draft.trim().to_string();
+                    if !msg.is_empty() && !comms.awaiting_reply {
+                        dispatch_talkback(&mut session, &mut comms, &bridge, msg);
+                    }
+                } else if field == ActiveTextField::JudgeReason
+                    && *state.get() == GameState::Judging
+                    && !cam_state.awaiting_ai_judge
+                {
+                    session.active_field = None;
+                    session.show_virtual_kb = false;
+                    let pose = rig_q.get_single().ok().map(|(rig, tf)| {
+                        (
+                            [tf.translation.x, tf.translation.z],
+                            [-rig.yaw.sin(), -rig.yaw.cos()],
+                        )
+                    });
+                    submit_pending_capture(
+                        &mut commands,
+                        &mut next_state,
+                        &mut cam_state,
+                        &mut session,
+                        &mut toast,
+                        &sfx,
+                        &bridge,
+                        pose,
+                    );
+                } else {
+                    session.active_field = None;
+                    session.show_virtual_kb = false;
+                }
+                break;
             }
             Key::Escape => {
                 session.active_field = None;
@@ -2409,6 +2660,37 @@ pub fn handle_ui_keyboard_and_ime(
             _ => {}
         }
     }
+}
+
+fn return_to_title_cleanly(
+    session: &mut GameSession,
+    cam_state: &mut LucidCameraState,
+    comms: &mut CommsOverlayState,
+    next_state: &mut NextState<GameState>,
+    cam_fog_q: &mut Query<&mut DistanceFog, With<MainCamera>>,
+) {
+    session.run_id = session.run_id.wrapping_add(1);
+    session.draft_config = None;
+    session.active_field = None;
+    session.show_virtual_kb = false;
+    session.virtual_kb_shift = false;
+    comms.open = false;
+    comms.awaiting_reply = false;
+    cam_state.raised = false;
+    cam_state.pending_capture = None;
+    cam_state.awaiting_ai_judge = false;
+    cam_state.waiting_for_clean_screenshot = false;
+
+    // Ensure Title screen always displays the serene origin Poolroom backdrop (even after Bedroom!)
+    session.current_chunk = ChunkCoord::new(0, 0);
+    if let Some(origin) = session.director.chunks.get_mut(&ChunkCoord::new(0, 0)) {
+        origin.dirty_render = true;
+    }
+    if let Ok(mut fog) = cam_fog_q.get_single_mut() {
+        fog.color = Color::srgba(0.84, 0.88, 0.90, 1.0);
+        fog.falloff = FogFalloff::Exponential { density: 0.044 };
+    }
+    next_state.set(GameState::Title);
 }
 
 /// Process all button interactions across every screen & overlay.
@@ -2424,13 +2706,15 @@ pub fn handle_ui_buttons(
         ResMut<LogPanelState>,
         ResMut<ToastNotice>,
     ),
-    (sfx, bridge): (Res<ProceduralSfx>, Res<RuntimeBridge>),
+    (mut sfx, bridge): (ResMut<ProceduralSfx>, Res<RuntimeBridge>),
     interactions: Query<(&Interaction, &UiAction), Changed<Interaction>>,
     dream_entities: Query<Entity, With<DreamWorldEntity>>,
     mut rig_q: Query<(&mut PlayerRig, &mut Transform)>,
     scoped_roots_q: Query<Entity, With<StateScoped<GameState>>>,
+    mut cam_fog_q: Query<&mut DistanceFog, With<MainCamera>>,
 ) {
     let mut rebuild_current_screen = false;
+    let in_settings = *state.get() == GameState::Settings;
 
     for (interaction, action) in &interactions {
         if *interaction != Interaction::Pressed {
@@ -2439,26 +2723,47 @@ pub fn handle_ui_buttons(
         match *action {
             UiAction::StartDream | UiAction::DreamAgain => {
                 clear_dream_world_entities(&mut commands, &dream_entities);
+                session.draft_config = None;
                 session.start_fresh_dream();
                 cam_state.raised = false;
                 cam_state.pending_capture = None;
+                cam_state.awaiting_ai_judge = false;
+                cam_state.waiting_for_clean_screenshot = false;
                 comms.open = false;
+                comms.awaiting_reply = false;
                 session.active_field = None;
                 session.show_virtual_kb = false;
                 reset_player_transform(&mut rig_q, Vec3::new(0.0, 1.68, 2.2), 0.0);
-                play_sfx(&mut commands, sfx.intercom.clone());
+                if let Ok(mut fog) = cam_fog_q.get_single_mut() {
+                    fog.color = Color::srgba(0.84, 0.88, 0.90, 1.0);
+                    fog.falloff = FogFalloff::Exponential { density: 0.044 };
+                }
+                sfx.play_intercom_throttled(&mut commands);
                 next_state.set(GameState::Playing);
             }
             UiAction::CycleDifficulty => {
-                session.config.difficulty = session.config.difficulty.next();
-                let _ = save_player_config(&session.config);
+                if in_settings {
+                    let cfg = session.editing_config_mut();
+                    cfg.difficulty = cfg.difficulty.next();
+                } else {
+                    session.config.difficulty = session.config.difficulty.next();
+                    let _ = save_player_config(&session.config);
+                }
             }
             UiAction::ToggleLanguage => {
-                session.config.language = session.config.language.toggle();
-                let _ = save_player_config(&session.config);
+                session.active_field = None;
+                session.show_virtual_kb = false;
+                if in_settings {
+                    let cfg = session.editing_config_mut();
+                    cfg.language = cfg.language.toggle();
+                } else {
+                    session.config.language = session.config.language.toggle();
+                    let _ = save_player_config(&session.config);
+                }
                 rebuild_current_screen = true;
             }
             UiAction::OpenSettings => {
+                session.draft_config = Some(session.config.clone());
                 session.active_field = None;
                 session.show_virtual_kb = false;
                 next_state.set(GameState::Settings);
@@ -2466,101 +2771,122 @@ pub fn handle_ui_buttons(
             UiAction::SelectSettingsTab(tab) => {
                 session.settings_tab = tab;
                 session.active_field = None;
+                session.show_virtual_kb = false;
                 rebuild_current_screen = true;
             }
             UiAction::CycleLogTier => {
-                let next = session.config.log_level.next();
-                session.config.log_level = next;
-                MaintenanceLogger::global().set_min_level(next);
-                log_panel.filter_tier = next;
-                let _ = save_player_config(&session.config);
+                if in_settings {
+                    let cfg = session.editing_config_mut();
+                    cfg.log_level = cfg.log_level.next();
+                } else {
+                    let next = session.config.log_level.next();
+                    session.config.log_level = next;
+                    MaintenanceLogger::global().set_min_level(next);
+                    log_panel.filter_tier = next;
+                    let _ = save_player_config(&session.config);
+                }
             }
             UiAction::CycleBackend => {
-                let next = session.config.backend.next();
-                session.config.backend = next;
+                let cfg = session.editing_config_mut();
+                let next = cfg.backend.next();
+                cfg.backend = next;
                 if next != AiBackendKind::OfflineProcedural {
-                    session.config.base_url = next.default_base_url().to_string();
-                    session.config.model = next.default_model().to_string();
+                    cfg.base_url = next.default_base_url().to_string();
+                    cfg.model = next.default_model().to_string();
                 }
             }
             UiAction::ToggleAuthMethod => {
-                session.config.auth_method = session.config.auth_method.toggle();
+                session.active_field = None;
+                session.show_virtual_kb = false;
+                let cfg = session.editing_config_mut();
+                cfg.auth_method = cfg.auth_method.toggle();
                 rebuild_current_screen = true;
             }
             UiAction::ToggleVision => {
-                session.config.vision_enabled = !session.config.vision_enabled;
+                let cfg = session.editing_config_mut();
+                cfg.vision_enabled = !cfg.vision_enabled;
             }
             UiAction::CycleOAuthPreset => {
-                let next = session.config.oauth.preset.next();
-                let mut oauth = session.config.oauth.clone();
-                next.apply_defaults(&mut oauth, &mut session.config);
-                session.config.oauth = oauth;
-                session.config.auth_method = AuthMethod::OAuth;
+                let cfg = session.editing_config_mut();
+                let next = cfg.oauth.preset.next();
+                let mut oauth = cfg.oauth.clone();
+                next.apply_defaults(&mut oauth, cfg);
+                cfg.oauth = oauth;
+                cfg.auth_method = AuthMethod::OAuth;
             }
             UiAction::PresetOpenAi => apply_api_preset(
-                &mut session.config,
+                session.editing_config_mut(),
                 AiBackendKind::OpenAiCompatible,
                 "https://api.openai.com/v1",
                 "gpt-4o-mini",
             ),
             UiAction::PresetOpenRouter => apply_api_preset(
-                &mut session.config,
+                session.editing_config_mut(),
                 AiBackendKind::OpenAiCompatible,
                 "https://openrouter.ai/api/v1",
                 "openai/gpt-4o-mini",
             ),
             UiAction::PresetOllama => apply_api_preset(
-                &mut session.config,
+                session.editing_config_mut(),
                 AiBackendKind::OpenAiCompatible,
                 "http://127.0.0.1:11434/v1",
                 "llama3.2",
             ),
             UiAction::PresetGemini => apply_api_preset(
-                &mut session.config,
+                session.editing_config_mut(),
                 AiBackendKind::Gemini,
                 AiBackendKind::Gemini.default_base_url(),
                 AiBackendKind::Gemini.default_model(),
             ),
             UiAction::PresetClaude => apply_api_preset(
-                &mut session.config,
+                session.editing_config_mut(),
                 AiBackendKind::Claude,
                 AiBackendKind::Claude.default_base_url(),
                 AiBackendKind::Claude.default_model(),
             ),
             UiAction::ToggleTouchScheme => {
-                session.config.touch.scheme = session.config.touch.scheme.toggle();
+                let cfg = session.editing_config_mut();
+                cfg.touch.scheme = cfg.touch.scheme.toggle();
             }
             UiAction::ToggleLeftHanded => {
-                session.config.touch.left_handed = !session.config.touch.left_handed;
+                let cfg = session.editing_config_mut();
+                cfg.touch.left_handed = !cfg.touch.left_handed;
             }
             UiAction::ToggleForceTouchHud => {
-                session.config.touch.force_show_touch_hud =
-                    !session.config.touch.force_show_touch_hud;
+                let cfg = session.editing_config_mut();
+                cfg.touch.force_show_touch_hud = !cfg.touch.force_show_touch_hud;
             }
             UiAction::AdjustTouchScale(dir) => {
-                session.config.touch.button_scale =
-                    (session.config.touch.button_scale + dir as f32 * 0.1).clamp(0.75, 1.35);
+                let cfg = session.editing_config_mut();
+                cfg.touch.button_scale =
+                    (cfg.touch.button_scale + dir as f32 * 0.1).clamp(0.75, 1.35);
             }
             UiAction::AdjustTouchSens(dir) => {
-                session.config.touch.look_sensitivity = (session.config.touch.look_sensitivity
-                    + dir as f32 * 0.001)
-                    .clamp(0.002, 0.012);
+                let cfg = session.editing_config_mut();
+                cfg.touch.look_sensitivity =
+                    (cfg.touch.look_sensitivity + dir as f32 * 0.001).clamp(0.002, 0.012);
             }
             UiAction::AdjustMouseSens(dir) => {
-                session.config.mouse_sensitivity =
-                    (session.config.mouse_sensitivity + dir as f32 * 0.0005).clamp(0.0008, 0.008);
+                let cfg = session.editing_config_mut();
+                cfg.mouse_sensitivity =
+                    (cfg.mouse_sensitivity + dir as f32 * 0.0005).clamp(0.0008, 0.008);
             }
             UiAction::ResetArchive => {
+                let zh = session.editing_config().language == Language::Chinese;
                 session.archive = SubjectArchive::default();
                 let _ = save_subject_archive(&session.archive);
                 toast.show(
-                    "Subject Archive reset to #042",
+                    if zh {
+                        "受试者归档已重置为 #042"
+                    } else {
+                        "Subject Archive reset to #042"
+                    },
                     Color::srgb(0.6, 0.9, 1.0),
                     3.0,
                 );
             }
             UiAction::FocusField(field) => {
-                session.active_field = Some(field);
+                session.focus_field(field);
             }
             UiAction::ClearFocusedField => {
                 if let Some(field) = session.active_field {
@@ -2569,12 +2895,27 @@ pub fn handle_ui_buttons(
             }
             UiAction::ToggleVirtualKb => {
                 session.show_virtual_kb = !session.show_virtual_kb;
+                if session.show_virtual_kb && session.active_field.is_none() {
+                    if let Some(default_f) =
+                        default_field_for_context(*state.get(), comms.open, &session)
+                    {
+                        session.focus_field(default_f);
+                    }
+                }
+            }
+            UiAction::VirtualShift => {
+                session.virtual_kb_shift = !session.virtual_kb_shift;
             }
             UiAction::VirtualKey(ch) => {
+                let actual = if session.virtual_kb_shift {
+                    shifted_virtual_key(ch)
+                } else {
+                    ch
+                };
                 if let Some(field) = session.active_field {
                     let s = active_field_mut(&mut session, &mut cam_state, &mut comms, field);
                     if s.len() < 300 {
-                        s.push(ch);
+                        s.push(actual);
                     }
                 }
             }
@@ -2585,38 +2926,54 @@ pub fn handle_ui_buttons(
             }
             UiAction::VirtualDone => {
                 session.show_virtual_kb = false;
+                session.virtual_kb_shift = false;
                 session.active_field = None;
             }
             UiAction::StartOAuthLogin => {
-                session.config.auth_method = AuthMethod::OAuth;
-                if session.config.backend == AiBackendKind::OfflineProcedural {
-                    session.config.backend = AiBackendKind::OpenAiCompatible;
-                }
-                bridge.spawn_oauth_login(session.config.oauth.clone());
+                let oauth_cfg = {
+                    let cfg = session.editing_config_mut();
+                    cfg.auth_method = AuthMethod::OAuth;
+                    if cfg.backend == AiBackendKind::OfflineProcedural {
+                        cfg.backend = AiBackendKind::OpenAiCompatible;
+                    }
+                    cfg.oauth.clone()
+                };
+                bridge.spawn_oauth_login(oauth_cfg);
             }
             UiAction::ExchangeManualCode => {
-                bridge.spawn_manual_pkce_exchange(
-                    session.config.oauth.clone(),
-                    session.oauth_manual_code.clone(),
-                );
+                let oauth_cfg = session.editing_config().oauth.clone();
+                bridge.spawn_manual_pkce_exchange(oauth_cfg, session.oauth_manual_code.clone());
             }
             UiAction::ClearOAuthToken => {
-                session.config.oauth.access_token.clear();
-                session.config.oauth.refresh_token.clear();
-                session.oauth_status = "Cleared local OAuth token.".to_string();
+                let zh = session.editing_config().language == Language::Chinese;
+                session.editing_config_mut().oauth.access_token.clear();
+                session.editing_config_mut().oauth.refresh_token.clear();
+                session.oauth_status = if zh {
+                    "已清除本地 OAuth 令牌。".to_string()
+                } else {
+                    "Cleared local OAuth token.".to_string()
+                };
             }
             UiAction::SaveAndReturn => {
+                if let Some(draft) = session.draft_config.take() {
+                    session.config = draft;
+                }
+                MaintenanceLogger::global().set_min_level(session.config.log_level);
+                log_panel.filter_tier = session.config.log_level;
                 session.active_field = None;
                 session.show_virtual_kb = false;
+                session.virtual_kb_shift = false;
                 let _ = save_player_config(&session.config);
                 next_state.set(GameState::Title);
             }
             UiAction::BackToTitle => {
-                session.active_field = None;
-                session.show_virtual_kb = false;
-                comms.open = false;
-                cam_state.raised = false;
-                next_state.set(GameState::Title);
+                return_to_title_cleanly(
+                    &mut session,
+                    &mut cam_state,
+                    &mut comms,
+                    &mut next_state,
+                    &mut cam_fog_q,
+                );
             }
             UiAction::ToggleLogPanel => {
                 log_panel.visible = !log_panel.visible;
@@ -2629,24 +2986,20 @@ pub fn handle_ui_buttons(
             }
             UiAction::ToggleCommsOverlay => {
                 comms.open = !comms.open;
-                session.active_field = if comms.open {
-                    Some(ActiveTextField::TalkBackInput)
+                if comms.open {
+                    session.focus_field(ActiveTextField::TalkBackInput);
                 } else {
-                    None
-                };
-                if !comms.open {
+                    session.active_field = None;
                     session.show_virtual_kb = false;
                 }
             }
             UiAction::HudToggleComms => {
                 if touch.hud_touch_debounce <= 0.0 {
                     comms.open = !comms.open;
-                    session.active_field = if comms.open {
-                        Some(ActiveTextField::TalkBackInput)
+                    if comms.open {
+                        session.focus_field(ActiveTextField::TalkBackInput);
                     } else {
-                        None
-                    };
-                    if !comms.open {
+                        session.active_field = None;
                         session.show_virtual_kb = false;
                     }
                 }
@@ -2658,11 +3011,13 @@ pub fn handle_ui_buttons(
             }
             UiAction::HudBackToTitle => {
                 if touch.hud_touch_debounce <= 0.0 {
-                    session.active_field = None;
-                    session.show_virtual_kb = false;
-                    comms.open = false;
-                    cam_state.raised = false;
-                    next_state.set(GameState::Title);
+                    return_to_title_cleanly(
+                        &mut session,
+                        &mut cam_state,
+                        &mut comms,
+                        &mut next_state,
+                        &mut cam_fog_q,
+                    );
                 }
             }
             UiAction::SendTalkBack => {
@@ -2732,7 +3087,11 @@ pub fn handle_ui_buttons(
                 session.show_virtual_kb = false;
                 cam_state.raised = false;
                 reset_player_transform(&mut rig_q, Vec3::new(0.0, 1.68, 2.2), 0.0);
-                play_sfx(&mut commands, sfx.intercom.clone());
+                if let Ok(mut fog) = cam_fog_q.get_single_mut() {
+                    fog.color = Color::srgba(0.84, 0.88, 0.90, 1.0);
+                    fog.falloff = FogFalloff::Exponential { density: 0.044 };
+                }
+                sfx.play_intercom_throttled(&mut commands);
                 next_state.set(GameState::Playing);
             }
             UiAction::CommitAdminAndWake => {
@@ -2780,6 +3139,7 @@ fn dispatch_talkback(
         ),
     );
     bridge.spawn_overseer_talkback(
+        session.run_id,
         session.config.clone(),
         session.narrative.clone(),
         session.stamina.heart_rate_bpm,
@@ -2803,12 +3163,13 @@ fn apply_api_preset(cfg: &mut PlayerAiConfig, backend: AiBackendKind, base_url: 
     cfg.model = model.to_string();
 }
 
-/// Refresh all dynamic labels, progress bars, joystick thumb nub, viewfinder, intercom & overlays.
+/// Dirty-checked UI refresh for all dynamic labels, progress bars, joystick knob, viewfinder,
+/// modal keyboard-shift alignment, intercom, and revision-cached log snapshots.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_dynamic_ui(
     state: Res<State<GameState>>,
-    (session, cam_state, toast, touch, log_panel, comms): (
-        Res<GameSession>,
+    mut session: ResMut<GameSession>,
+    (cam_state, toast, touch, log_panel, comms): (
         Res<LucidCameraState>,
         Res<ToastNotice>,
         Res<TouchControls>,
@@ -2823,7 +3184,7 @@ pub fn update_dynamic_ui(
         Query<&mut Node, With<IntercomBannerRoot>>,
         Query<&mut Node, With<TouchHudRoot>>,
         Query<&mut Node, With<LogOverlayRoot>>,
-        Query<&mut Node, With<CommsOverlayRoot>>,
+        Query<(&mut Node, Option<&CommsOverlayRoot>), With<KbShiftableContainer>>,
         Query<&mut Node, With<VirtualKbRoot>>,
         Query<&mut Node, With<BedroomEpilogueCard>>,
         Query<&mut Node, With<JoystickKnob>>,
@@ -2852,144 +3213,194 @@ pub fn update_dynamic_ui(
     >,
 ) {
     let current_state = *state.get();
-    let lang = session.config.language;
+    let edit_cfg = session.editing_config().clone();
+    let lang = edit_cfg.language;
     let chips = quick_rebuttals(session.narrative.act, lang);
+
+    // Check log revision once per frame (zero mutex/allocation overhead when logs are unchanged!)
+    let current_log_rev = MaintenanceLogger::global().revision();
+    let log_dirty = log_panel.visible
+        && (current_log_rev != session.last_log_revision
+            || log_panel.filter_tier != session.last_log_filter);
+    let cached_log_body = if log_dirty {
+        session.last_log_revision = current_log_rev;
+        session.last_log_filter = log_panel.filter_tier;
+        let entries = MaintenanceLogger::global().snapshot(log_panel.filter_tier, 16);
+        Some(if entries.is_empty() {
+            "(no entries)".to_string()
+        } else {
+            entries
+                .iter()
+                .map(|e| e.format_line())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    } else {
+        None
+    };
 
     for (label, mut text, mut color) in &mut labels {
         match *label {
             DynamicLabel::TitleDifficulty => {
-                text.0 = format!("DIFFICULTY: {}", session.config.difficulty.label());
+                set_text_if_changed(&mut text, &format!("DIFFICULTY: {}", edit_cfg.difficulty.label()));
             }
             DynamicLabel::TitleLogTier => {
-                text.0 = format!("LOG: {}", session.config.log_level.label());
+                set_text_if_changed(&mut text, &format!("LOG: {}", edit_cfg.log_level.label()));
             }
             DynamicLabel::TitleLanguage | DynamicLabel::SettingsLanguage => {
-                text.0 = format!("LANG: {}", lang.label());
+                set_text_if_changed(&mut text, &format!("LANG: {}", lang.label()));
             }
             DynamicLabel::TitleAiStatus => {
-                text.0 = format!(
-                    "{} #{:03} | {} | {}",
-                    tr(lang, "受试者", "Subject"),
-                    session.archive.next_subject_number,
-                    session.config.backend.label(),
-                    session.config.redacted_credential_summary()
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "{} #{:03} | {} | {}",
+                        tr(lang, "受试者", "Subject"),
+                        session.archive.next_subject_number,
+                        session.config.backend.label(),
+                        session.config.redacted_credential_summary()
+                    ),
                 );
             }
             DynamicLabel::SettingsBackend => {
-                text.0 = format!("Backend: {}", session.config.backend.label());
+                set_text_if_changed(&mut text, &format!("Backend: {}", edit_cfg.backend.label()));
             }
             DynamicLabel::SettingsAuthMethod => {
-                text.0 = format!("Auth: {}", session.config.auth_method.label());
+                set_text_if_changed(&mut text, &format!("Auth: {}", edit_cfg.auth_method.label()));
             }
             DynamicLabel::SettingsVision => {
-                text.0 = if session.config.vision_enabled {
-                    "Vision: ON".to_string()
-                } else {
-                    "Vision: OFF".to_string()
-                };
+                set_text_if_changed(
+                    &mut text,
+                    if edit_cfg.vision_enabled {
+                        "Vision: ON"
+                    } else {
+                        "Vision: OFF"
+                    },
+                );
             }
             DynamicLabel::SettingsOAuthPreset => {
-                text.0 = format!("Preset: {}", session.config.oauth.preset.label());
+                set_text_if_changed(
+                    &mut text,
+                    &format!("Preset: {}", edit_cfg.oauth.preset.label()),
+                );
             }
             DynamicLabel::SettingsOAuthStatus => {
-                let tok = if session.config.oauth.access_token.is_empty() {
+                let tok = if edit_cfg.oauth.access_token.is_empty() {
                     "no token".to_string()
                 } else {
-                    format!(
-                        "token={}",
-                        redact_secret(&session.config.oauth.access_token)
-                    )
+                    format!("token={}", redact_secret(&edit_cfg.oauth.access_token))
                 };
-                if let Some((url, code)) = &session.oauth_device_prompt {
-                    text.0 = format!(
-                        "{} | CODE: {} @ {} ({})",
-                        session.oauth_status, code, url, tok
-                    );
+                let next = if let Some((url, code)) = &session.oauth_device_prompt {
+                    format!("{} | CODE: {} @ {} ({})", session.oauth_status, code, url, tok)
                 } else {
-                    text.0 = format!("{} ({})", session.oauth_status, tok);
-                }
+                    format!("{} ({})", session.oauth_status, tok)
+                };
+                set_text_if_changed(&mut text, &next);
             }
             DynamicLabel::SettingsTouchScheme => {
-                text.0 = format!(
-                    "{}: {}",
-                    tr(lang, "触控方案", "Scheme"),
-                    session.config.touch.scheme.label(lang)
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "触控方案", "Scheme"),
+                        edit_cfg.touch.scheme.label(lang)
+                    ),
                 );
             }
             DynamicLabel::SettingsLeftHanded => {
-                text.0 = format!(
-                    "{}: {}",
-                    tr(lang, "左右手互换", "Left-Handed"),
-                    if session.config.touch.left_handed {
-                        "ON"
-                    } else {
-                        "OFF"
-                    }
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "左右手互换", "Left-Handed"),
+                        if edit_cfg.touch.left_handed {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
+                    ),
                 );
             }
             DynamicLabel::SettingsForceTouch => {
-                text.0 = format!(
-                    "{}: {}",
-                    tr(lang, "强制显示触控", "Touch HUD"),
-                    if session.config.touch.force_show_touch_hud {
-                        "ON"
-                    } else {
-                        "AUTO"
-                    }
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "强制显示触控", "Touch HUD"),
+                        if edit_cfg.touch.force_show_touch_hud {
+                            "ON"
+                        } else {
+                            "AUTO"
+                        }
+                    ),
                 );
             }
             DynamicLabel::SettingsTouchScale => {
-                text.0 = format!(
-                    "{}: {:.0}%",
-                    tr(lang, "触控按键缩放", "Touch Scale"),
-                    session.config.touch.button_scale * 100.0
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "{}: {:.0}%",
+                        tr(lang, "触控按键缩放", "Touch Scale"),
+                        edit_cfg.touch.button_scale * 100.0
+                    ),
                 );
             }
             DynamicLabel::SettingsTouchSens => {
-                text.0 = format!(
-                    "{}: {:.1}",
-                    tr(lang, "触控转向灵敏度", "Touch Look Sens"),
-                    session.config.touch.look_sensitivity * 1000.0
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "{}: {:.1}",
+                        tr(lang, "触控转向灵敏度", "Touch Look Sens"),
+                        edit_cfg.touch.look_sensitivity * 1000.0
+                    ),
                 );
             }
             DynamicLabel::SettingsMouseSens => {
-                text.0 = format!(
-                    "{}: {:.1}",
-                    tr(lang, "鼠标灵敏度", "Mouse Sens"),
-                    session.config.mouse_sensitivity * 1000.0
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "{}: {:.1}",
+                        tr(lang, "鼠标灵敏度", "Mouse Sens"),
+                        edit_cfg.mouse_sensitivity * 1000.0
+                    ),
                 );
             }
             DynamicLabel::SettingsArchiveInfo => {
-                text.0 = format!(
-                    "{}: #{:03} | {}: {}",
-                    tr(lang, "下一位受试者编号", "Next Subject ID"),
-                    session.archive.next_subject_number,
-                    tr(lang, "已归档前任记录", "Archived Predecessors"),
-                    session.archive.entries.len()
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "{}: #{:03} | {}: {}",
+                        tr(lang, "下一位受试者编号", "Next Subject ID"),
+                        session.archive.next_subject_number,
+                        tr(lang, "已归档前任记录", "Archived Predecessors"),
+                        session.archive.entries.len()
+                    ),
                 );
             }
             DynamicLabel::FieldText(f) => {
                 let focused = session.active_field == Some(f);
                 let val = field_display_value(&session, &cam_state, &comms, f, focused);
-                text.0 = if focused {
+                let next = if focused {
                     format!("{val}{}_", session.ime_preedit)
                 } else {
                     val
                 };
+                set_text_if_changed(&mut text, &next);
             }
             DynamicLabel::HudActAndStats => {
-                if current_state == GameState::Bedroom {
-                    text.0 = tr(lang, "现实清晨卧室", "REALITY BEDROOM").to_string();
+                let next = if current_state == GameState::Bedroom {
+                    tr(lang, "现实清晨卧室", "REALITY BEDROOM").to_string()
                 } else {
-                    text.0 = format!(
+                    format!(
                         "{} | {}/{} | {} {:.0}%",
                         act_title(session.narrative.act, lang),
                         session.progress.flaw_count(),
                         TARGET_FLAWS,
                         tr(lang, "同化", "ASSIM"),
                         session.progress.assimilation
-                    );
-                }
+                    )
+                };
+                set_text_if_changed(&mut text, &next);
             }
             DynamicLabel::HudStaminaText => {
                 let status = if session.stamina.exhausted {
@@ -2999,100 +3410,103 @@ pub fn update_dynamic_ui(
                 } else {
                     tr(lang, "平稳", "STEADY")
                 };
-                text.0 = format!(
-                    "{} {:.0}% | {:.0} BPM | {}",
-                    tr(lang, "体力", "STA"),
-                    session.stamina.current,
-                    session.stamina.heart_rate_bpm,
-                    status
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "{} {:.0}% | {:.0} BPM | {}",
+                        tr(lang, "体力", "STA"),
+                        session.stamina.current,
+                        session.stamina.heart_rate_bpm,
+                        status
+                    ),
                 );
-                color.0 = if session.stamina.exhausted {
+                let next_col = if session.stamina.exhausted {
                     Color::srgb(1.0, 0.35, 0.35)
                 } else if session.stamina.current < 25.0 {
                     Color::srgb(1.0, 0.78, 0.34)
                 } else {
                     Color::srgb(0.64, 0.92, 0.96)
                 };
+                set_color_if_changed(&mut color.0, next_col);
             }
             DynamicLabel::HudAmbient => {
-                text.0 = session.current_ambient.clone();
+                set_text_if_changed(&mut text, &session.current_ambient);
             }
             DynamicLabel::HudToast => {
                 if toast.timer > 0.0 {
-                    text.0 = toast.text.clone();
-                    color.0 = toast.color;
-                } else {
+                    set_text_if_changed(&mut text, &toast.text);
+                    set_color_if_changed(&mut color.0, toast.color);
+                } else if !text.0.is_empty() {
                     text.0.clear();
                 }
             }
             DynamicLabel::IntercomHeader => {
-                text.0 = format!(
-                    "A.R.I.A. [{}]  |  #{:03}  |  {} {:.0}%",
-                    session.narrative.mood.badge(lang),
-                    session.narrative.subject_number,
-                    tr(lang, "破防度", "INSTABILITY"),
-                    session.narrative.instability
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "A.R.I.A. [{}]  |  #{:03}  |  {} {:.0}%",
+                        session.narrative.mood.badge(lang),
+                        session.narrative.subject_number,
+                        tr(lang, "破防度", "INSTABILITY"),
+                        session.narrative.instability
+                    ),
                 );
             }
             DynamicLabel::IntercomBody => {
-                text.0 = session.narrative.current_broadcast.clone();
+                set_text_if_changed(&mut text, &session.narrative.current_broadcast);
             }
             DynamicLabel::ViewfinderTarget => {
-                text.0 = cam_state.scanned_label.clone();
+                set_text_if_changed(&mut text, &cam_state.scanned_label);
             }
             DynamicLabel::ViewfinderSign => {
-                text.0 = cam_state.scanned_sign_text.clone().unwrap_or_default();
+                let s = cam_state.scanned_sign_text.as_deref().unwrap_or("");
+                set_text_if_changed(&mut text, s);
             }
             DynamicLabel::JudgeStatus => {
-                text.0 = if cam_state.awaiting_ai_judge {
-                    tr(
-                        lang,
-                        "正在交由 A.R.I.A. / AI 裁判裁决...",
-                        "Consulting AI Judge...",
-                    )
-                    .to_string()
+                let next = if cam_state.awaiting_ai_judge {
+                    tr(lang, "正在交由 A.R.I.A. / AI 裁判裁决...", "Consulting AI Judge...")
                 } else {
                     tr(
                         lang,
                         "选择异常类别或输入理由，点击提交（按 KB 可呼出内置键盘）",
                         "Pick a tag or type a reason, then Submit (tap KB for touch keyboard)",
                     )
-                    .to_string()
                 };
+                set_text_if_changed(&mut text, next);
             }
             DynamicLabel::JudgeReasonText => {
                 let focused = session.active_field == Some(ActiveTextField::JudgeReason);
-                text.0 = if focused {
+                let next = if focused {
                     format!("{}{}_", cam_state.reason_input, session.ime_preedit)
                 } else if cam_state.reason_input.is_empty() {
-                    tr(
-                        lang,
-                        "（点此输入补充理由）",
-                        "(tap to type optional reason)",
-                    )
-                    .to_string()
+                    tr(lang, "（点此输入补充理由）", "(tap to type optional reason)").to_string()
                 } else {
                     cam_state.reason_input.clone()
                 };
+                set_text_if_changed(&mut text, &next);
             }
             DynamicLabel::CommsHeader => {
-                text.0 = format!(
-                    "A.R.I.A. [{}] — {} {:.0}%",
-                    session.narrative.mood.badge(lang),
-                    tr(lang, "破防度", "INSTABILITY"),
-                    session.narrative.instability
+                set_text_if_changed(
+                    &mut text,
+                    &format!(
+                        "A.R.I.A. [{}] — {} {:.0}%",
+                        session.narrative.mood.badge(lang),
+                        tr(lang, "破防度", "INSTABILITY"),
+                        session.narrative.instability
+                    ),
                 );
             }
             DynamicLabel::CommsAriaLast => {
-                text.0 = if comms.awaiting_reply {
+                let next = if comms.awaiting_reply {
                     tr(lang, "A.R.I.A. 正在回应中...", "A.R.I.A. is responding...").to_string()
                 } else {
                     format!("A.R.I.A.: {}", session.narrative.current_broadcast)
                 };
+                set_text_if_changed(&mut text, &next);
             }
             DynamicLabel::CommsDraftText => {
                 let focused = session.active_field == Some(ActiveTextField::TalkBackInput);
-                text.0 = if focused {
+                let next = if focused {
                     format!("{}{}_", comms.draft, session.ime_preedit)
                 } else if comms.draft.is_empty() {
                     tr(
@@ -3104,14 +3518,21 @@ pub fn update_dynamic_ui(
                 } else {
                     comms.draft.clone()
                 };
+                set_text_if_changed(&mut text, &next);
+            }
+            DynamicLabel::CommsSendBtn => {
+                set_text_if_changed(&mut text, tr(lang, "发送回怼", "SEND REPLY"));
+            }
+            DynamicLabel::CommsCloseBtn => {
+                set_text_if_changed(&mut text, tr(lang, "关闭", "CLOSE"));
             }
             DynamicLabel::QuickRebuttal(i) => {
-                text.0 = chips[i.min(2)].to_string();
+                set_text_if_changed(&mut text, chips[i.min(2)]);
             }
             DynamicLabel::EndingNoteText => {
                 let focused = session.active_field == Some(ActiveTextField::EndingNoteInput);
                 let s = &session.narrative.archive_note_input;
-                text.0 = if focused {
+                let next = if focused {
                     format!("{s}{}_", session.ime_preedit)
                 } else if s.is_empty() {
                     tr(
@@ -3123,142 +3544,234 @@ pub fn update_dynamic_ui(
                 } else {
                     s.clone()
                 };
+                set_text_if_changed(&mut text, &next);
+            }
+            DynamicLabel::AwakeningLiveFeed => {
+                set_text_if_changed(
+                    &mut text,
+                    &format!("A.R.I.A.: {}", session.narrative.current_broadcast),
+                );
             }
             DynamicLabel::LogHeader => {
-                let path = MaintenanceLogger::global()
-                    .log_file_path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "RAM".to_string());
-                text.0 = format!("LOGS [{}] | {}", log_panel.filter_tier.label(), path);
-            }
-            DynamicLabel::LogBody => {
                 if log_panel.visible {
-                    let entries = MaintenanceLogger::global().snapshot(log_panel.filter_tier, 16);
-                    text.0 = if entries.is_empty() {
-                        "(no entries)".to_string()
-                    } else {
-                        entries
-                            .iter()
-                            .map(|e| e.format_line())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    };
+                    let path = MaintenanceLogger::global()
+                        .log_file_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "RAM".to_string());
+                    set_text_if_changed(
+                        &mut text,
+                        &format!("LOGS [{}] | {}", log_panel.filter_tier.label(), path),
+                    );
                 }
             }
+            DynamicLabel::LogBody => {
+                if let Some(body) = &cached_log_body {
+                    set_text_if_changed(&mut text, body);
+                }
+            }
+            DynamicLabel::LogTierBtn => {
+                set_text_if_changed(&mut text, tr(lang, "级别", "TIER"));
+            }
+            DynamicLabel::LogClearBtn => {
+                set_text_if_changed(&mut text, tr(lang, "清空", "CLEAR"));
+            }
             DynamicLabel::TouchSprintText => {
-                text.0 = if touch.sprint_toggled || touch.joystick_auto_sprint {
-                    "RUN ●".to_string()
-                } else {
-                    "RUN".to_string()
-                };
+                set_text_if_changed(
+                    &mut text,
+                    if touch.sprint_toggled || touch.joystick_auto_sprint {
+                        "RUN ●"
+                    } else {
+                        "RUN"
+                    },
+                );
             }
             DynamicLabel::TouchCameraText => {
-                text.0 = if cam_state.raised {
-                    "CAM ●".to_string()
+                set_text_if_changed(&mut text, if cam_state.raised { "CAM ●" } else { "CAM" });
+            }
+            DynamicLabel::VirtualKbKey(ch) => {
+                let displayed = if session.virtual_kb_shift {
+                    shifted_virtual_key(ch)
                 } else {
-                    "CAM".to_string()
+                    ch
                 };
+                let mut buf = [0u8; 4];
+                set_text_if_changed(&mut text, displayed.encode_utf8(&mut buf));
+            }
+            DynamicLabel::VirtualShiftBtn => {
+                set_text_if_changed(
+                    &mut text,
+                    if session.virtual_kb_shift {
+                        "SHIFT ●"
+                    } else {
+                        "SHIFT"
+                    },
+                );
             }
         }
     }
 
     if let Ok((mut bar_node, mut bar_bg)) = stamina_bar.get_single_mut() {
-        bar_node.width = Val::Percent(session.stamina.current.clamp(0.0, 100.0));
-        bar_bg.0 = if session.stamina.exhausted {
+        let w = Val::Percent(session.stamina.current.clamp(0.0, 100.0));
+        if bar_node.width != w {
+            bar_node.width = w;
+        }
+        let next_col = if session.stamina.exhausted {
             Color::srgb(0.95, 0.24, 0.26)
         } else if session.stamina.current < 25.0 {
             Color::srgb(0.96, 0.68, 0.22)
         } else {
             Color::srgb(0.30, 0.88, 0.84)
         };
+        set_color_if_changed(&mut bar_bg.0, next_col);
     }
 
     if let Ok(mut ib) = instab_bar.get_single_mut() {
-        ib.width = Val::Percent(session.narrative.instability.clamp(0.0, 100.0));
+        let w = Val::Percent(session.narrative.instability.clamp(0.0, 100.0));
+        if ib.width != w {
+            ib.width = w;
+        }
     }
 
     if let Ok(mut vf) = overlays.p0().get_single_mut() {
-        vf.display = if cam_state.raised {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display_if_changed(
+            &mut vf,
+            if cam_state.raised {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
     if let Ok(mut ic) = overlays.p1().get_single_mut() {
-        ic.display = if session.narrative.broadcast_timer > 0.0
-            && !session.narrative.current_broadcast.is_empty()
-        {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display_if_changed(
+            &mut ic,
+            if session.narrative.broadcast_timer > 0.0
+                && !session.narrative.current_broadcast.is_empty()
+            {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
     if let Ok(mut tr_node) = overlays.p2().get_single_mut() {
-        tr_node.display = if touch.show_touch_hud {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display_if_changed(
+            &mut tr_node,
+            if touch.show_touch_hud {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
     if let Ok(mut lr) = overlays.p3().get_single_mut() {
-        lr.display = if log_panel.visible {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display_if_changed(
+            &mut lr,
+            if log_panel.visible {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
-    if let Ok(mut cr) = overlays.p4().get_single_mut() {
-        cr.display = if comms.open {
-            Display::Flex
-        } else {
-            Display::None
-        };
+    // Shift Settings/Judging/Awakening/Comms cards to top-aligned whenever [KB] is visible!
+    let target_align = if session.show_virtual_kb {
+        AlignItems::FlexStart
+    } else {
+        AlignItems::Center
+    };
+    let target_top_pad = if session.show_virtual_kb {
+        Val::Px(8.0)
+    } else {
+        Val::Px(0.0)
+    };
+    for (mut node, is_comms) in &mut overlays.p4() {
+        if is_comms.is_some() {
+            set_display_if_changed(
+                &mut node,
+                if comms.open {
+                    Display::Flex
+                } else {
+                    Display::None
+                },
+            );
+        }
+        if node.align_items != target_align {
+            node.align_items = target_align;
+        }
+        if node.padding.top != target_top_pad {
+            node.padding.top = target_top_pad;
+        }
     }
     if let Ok(mut kb) = overlays.p5().get_single_mut() {
-        kb.display = if session.show_virtual_kb {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display_if_changed(
+            &mut kb,
+            if session.show_virtual_kb {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
     if let Ok(mut ep) = overlays.p6().get_single_mut() {
-        ep.display = if session.progress.sixth_flaw_found {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display_if_changed(
+            &mut ep,
+            if session.progress.sixth_flaw_found {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
     if let Ok(mut knob) = overlays.p7().get_single_mut() {
-        knob.left = Val::Px(touch.joystick_visual_offset.x);
-        knob.top = Val::Px(touch.joystick_visual_offset.y);
+        let lx = Val::Px(touch.joystick_visual_offset.x);
+        let ly = Val::Px(touch.joystick_visual_offset.y);
+        if knob.left != lx {
+            knob.left = lx;
+        }
+        if knob.top != ly {
+            knob.top = ly;
+        }
     }
 
     if let Ok(mut flash_bg) = flash.get_single_mut() {
         let alpha = (cam_state.flash_timer / 0.25).clamp(0.0, 1.0) * 0.82;
-        flash_bg.0 = Color::srgba(1.0, 1.0, 1.0, alpha);
+        set_color_if_changed(&mut flash_bg.0, Color::srgba(1.0, 1.0, 1.0, alpha));
     }
     if let Ok((mut bg, mut border)) = backlash.get_single_mut() {
         let pulse = (session.progress.backlash_timer / 2.6).clamp(0.0, 1.0);
         let assim_edge = (session.progress.assimilation / 100.0).clamp(0.0, 1.0) * 0.25;
-        bg.0 = Color::srgba(0.65, 0.05, 0.10, pulse * 0.26);
-        border.0 = Color::srgba(0.95, 0.14, 0.20, (pulse * 0.8 + assim_edge).min(0.9));
+        set_color_if_changed(&mut bg.0, Color::srgba(0.65, 0.05, 0.10, pulse * 0.26));
+        set_color_if_changed(
+            &mut border.0,
+            Color::srgba(0.95, 0.14, 0.20, (pulse * 0.8 + assim_edge).min(0.9)),
+        );
     }
 
     for (marker, mut border) in &mut field_borders {
-        border.0 = if session.active_field == Some(marker.0) {
+        let next = if session.active_field == Some(marker.0) {
             Color::srgb(0.40, 0.96, 0.90)
         } else {
             Color::srgba(0.45, 0.60, 0.68, 0.45)
         };
+        set_color_if_changed(&mut border.0, next);
     }
 
     for (action, mut bg) in &mut tag_bgs {
         if let UiAction::SelectTag(cat) = *action {
-            bg.0 = if cam_state.selected_tag == cat {
+            let next = if cam_state.selected_tag == cat {
                 Color::srgb(0.18, 0.56, 0.64)
             } else {
                 Color::srgb(0.14, 0.24, 0.30)
             };
+            set_color_if_changed(&mut bg.0, next);
+        } else if matches!(*action, UiAction::VirtualShift) {
+            let next = if session.virtual_kb_shift {
+                Color::srgb(0.18, 0.54, 0.64)
+            } else {
+                Color::srgb(0.22, 0.28, 0.36)
+            };
+            set_color_if_changed(&mut bg.0, next);
         }
     }
 }
@@ -3270,26 +3783,27 @@ fn field_display_value(
     field: ActiveTextField,
     focused: bool,
 ) -> String {
+    let cfg = session.editing_config();
     match field {
-        ActiveTextField::BaseUrl => session.config.base_url.clone(),
-        ActiveTextField::Model => session.config.model.clone(),
+        ActiveTextField::BaseUrl => cfg.base_url.clone(),
+        ActiveTextField::Model => cfg.model.clone(),
         ActiveTextField::ApiKey => {
             if focused {
-                session.config.api_key.clone()
+                cfg.api_key.clone()
             } else {
-                redact_secret(&session.config.api_key)
+                redact_secret(&cfg.api_key)
             }
         }
-        ActiveTextField::OAuthClientId => session.config.oauth.client_id.clone(),
+        ActiveTextField::OAuthClientId => cfg.oauth.client_id.clone(),
         ActiveTextField::OAuthClientSecret => {
             if focused {
-                session.config.oauth.client_secret.clone()
+                cfg.oauth.client_secret.clone()
             } else {
-                redact_secret(&session.config.oauth.client_secret)
+                redact_secret(&cfg.oauth.client_secret)
             }
         }
-        ActiveTextField::OAuthAuthUrl => session.config.oauth.auth_url.clone(),
-        ActiveTextField::OAuthTokenUrl => session.config.oauth.token_url.clone(),
+        ActiveTextField::OAuthAuthUrl => cfg.oauth.auth_url.clone(),
+        ActiveTextField::OAuthTokenUrl => cfg.oauth.token_url.clone(),
         ActiveTextField::OAuthManualCode => session.oauth_manual_code.clone(),
         ActiveTextField::JudgeReason => cam_state.reason_input.clone(),
         ActiveTextField::TalkBackInput => comms.draft.clone(),
