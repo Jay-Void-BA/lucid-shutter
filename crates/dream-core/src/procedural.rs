@@ -186,10 +186,7 @@ pub fn generate_procedural_chunk(
 
     // Backrooms / Poolrooms structural pillars & alcoves that create sightline occlusion!
     let pillar_positions = if theme == RoomTheme::Poolroom {
-        vec![
-            [-4.65, 0.0, -4.65],
-            [4.65, 0.0, 4.65],
-        ]
+        vec![[-4.65, 0.0, -4.65], [4.65, 0.0, 4.65]]
     } else if theme == RoomTheme::FluorescentHall {
         vec![
             [rng.gen_range(-3.8..-2.2), 0.0, rng.gen_range(-3.8..-2.2)],

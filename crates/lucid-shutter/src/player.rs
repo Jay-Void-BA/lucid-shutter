@@ -500,9 +500,8 @@ pub fn update_player_and_dream(
     }
 
     rig.yaw += yaw_delta.clamp(-MAX_ROT_DELTA_PER_FRAME, MAX_ROT_DELTA_PER_FRAME);
-    rig.pitch = (rig.pitch
-        + pitch_delta.clamp(-MAX_ROT_DELTA_PER_FRAME, MAX_ROT_DELTA_PER_FRAME))
-    .clamp(-FRAC_PI_2 + 0.12, FRAC_PI_2 - 0.12);
+    rig.pitch = (rig.pitch + pitch_delta.clamp(-MAX_ROT_DELTA_PER_FRAME, MAX_ROT_DELTA_PER_FRAME))
+        .clamp(-FRAC_PI_2 + 0.12, FRAC_PI_2 - 0.12);
 
     // 2) Movement intent (WASD + analog multi-touch joystick / 8-way D-Pad)
     let mut wish = Vec2::ZERO;
@@ -667,10 +666,9 @@ pub fn update_player_and_dream(
                     (rig_tf.translation.x, rig_tf.translation.z + 3.6),
                     (cx, cz + 2.4),
                 ];
-                if let Some((tx, tz)) = candidates
-                    .into_iter()
-                    .find(|&(cand_x, cand_z)| !overlaps_any_wall(cand_x, cand_z, radius, &colliders))
-                {
+                if let Some((tx, tz)) = candidates.into_iter().find(|&(cand_x, cand_z)| {
+                    !overlaps_any_wall(cand_x, cand_z, radius, &colliders)
+                }) {
                     rig_tf.translation.x = tx;
                     rig_tf.translation.z = tz;
                     session.spatial_loop_cooldown = 4.0;

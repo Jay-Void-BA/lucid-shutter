@@ -10,9 +10,7 @@ mod world_render;
 
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
-use dream_core::auth::{
-    load_player_config, load_subject_archive, save_player_config, AuthMethod,
-};
+use dream_core::auth::{load_player_config, load_subject_archive, save_player_config, AuthMethod};
 use dream_core::flaw::FlawEvidence;
 use dream_core::logging::{log_event, LogLevel, MaintenanceLogger};
 use dream_core::narrative::Language;
@@ -345,9 +343,7 @@ fn drain_runtime_bridge_events(
                                 if zh {
                                     format!("外部 AI 裁决暂不可用（{err}），已安全舍弃本次照片。")
                                 } else {
-                                    format!(
-                                        "AI Judge unavailable ({err}). Photo discarded safely."
-                                    )
+                                    format!("AI Judge unavailable ({err}). Photo discarded safely.")
                                 },
                                 Color::srgb(0.96, 0.80, 0.40),
                                 4.0,

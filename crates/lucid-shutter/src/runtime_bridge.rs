@@ -6,8 +6,6 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use bevy::prelude::*;
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use image::ImageFormat;
-use tokio::task::JoinHandle;
 use dream_core::ai::prompts::AiVerdict;
 use dream_core::ai::AiService;
 use dream_core::auth::device_flow::{poll_device_token, start_device_flow};
@@ -24,6 +22,8 @@ use dream_core::narrative::{
 };
 use dream_core::procedural::generate_procedural_chunk;
 use dream_core::Difficulty;
+use image::ImageFormat;
+use tokio::task::JoinHandle;
 
 /// Messages returned asynchronously from the background Tokio runtime to Bevy ECS.
 pub enum AsyncEvent {

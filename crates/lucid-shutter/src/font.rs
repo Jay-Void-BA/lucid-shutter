@@ -51,9 +51,7 @@ impl FromWorld for UiFont {
                     log_event(
                         LogLevel::Warn,
                         "font",
-                        format!(
-                            "failed to parse fallback sans font: {err:?}; using Bevy default"
-                        ),
+                        format!("failed to parse fallback sans font: {err:?}; using Bevy default"),
                     );
                     Handle::default()
                 }

@@ -413,9 +413,7 @@ pub fn sync_mobile_ime(
     // Two-way sync with Android GameActivity GameTextInput buffer (makes Gboard/Pinyin work cleanly!)
     #[cfg(target_os = "android")]
     {
-        if let (Some(field), Some(app)) =
-            (session.active_field, bevy::window::ANDROID_APP.get())
-        {
+        if let (Some(field), Some(app)) = (session.active_field, bevy::window::ANDROID_APP.get()) {
             let st = app.text_input_state();
             if st.text != session.android_ime_prev_text {
                 let sanitized: String = st
@@ -428,8 +426,7 @@ pub fn sync_mobile_ime(
                     sanitized.clone();
                 session.android_ime_prev_text = st.text;
             } else {
-                let cur =
-                    active_field_mut(&mut session, &mut cam_state, &mut comms, field).clone();
+                let cur = active_field_mut(&mut session, &mut cam_state, &mut comms, field).clone();
                 if cur != session.android_ime_prev_text {
                     let mut updated = st;
                     let end = cur.len();
@@ -1846,46 +1843,47 @@ fn spawn_shared_hud(
                             ..default()
                         })
                         .with_children(|grid| {
-                            let dpad_cell = |row: &mut ChildBuilder,
-                                             lbl: &str,
-                                             zone: TouchZoneKind,
-                                             diagonal: bool| {
-                                let bg = if diagonal {
-                                    Color::srgba(0.10, 0.14, 0.18, 0.28)
-                                } else {
-                                    Color::srgba(0.10, 0.14, 0.18, 0.54)
+                            let dpad_cell =
+                                |row: &mut ChildBuilder,
+                                 lbl: &str,
+                                 zone: TouchZoneKind,
+                                 diagonal: bool| {
+                                    let bg = if diagonal {
+                                        Color::srgba(0.10, 0.14, 0.18, 0.28)
+                                    } else {
+                                        Color::srgba(0.10, 0.14, 0.18, 0.54)
+                                    };
+                                    let border_col = if diagonal {
+                                        Color::srgba(0.88, 0.96, 1.0, 0.22)
+                                    } else {
+                                        Color::srgba(0.88, 0.96, 1.0, 0.48)
+                                    };
+                                    row.spawn((
+                                        TouchZoneMarker(zone),
+                                        Node {
+                                            width: Val::Px(dpad_btn),
+                                            height: Val::Px(dpad_btn),
+                                            justify_content: JustifyContent::Center,
+                                            align_items: AlignItems::Center,
+                                            border: UiRect::all(Val::Px(1.4)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(bg),
+                                        BorderColor(border_col),
+                                    ))
+                                    .with_children(|t| {
+                                        t.spawn((
+                                            Text::new(lbl),
+                                            font.style(if diagonal { 13.0 } else { 16.0 }),
+                                            TextColor(Color::srgba(
+                                                0.95,
+                                                0.99,
+                                                1.0,
+                                                if diagonal { 0.55 } else { 0.92 },
+                                            )),
+                                        ));
+                                    });
                                 };
-                                let border_col = if diagonal {
-                                    Color::srgba(0.88, 0.96, 1.0, 0.22)
-                                } else {
-                                    Color::srgba(0.88, 0.96, 1.0, 0.48)
-                                };
-                                row.spawn((
-                                    TouchZoneMarker(zone),
-                                    Node {
-                                        width: Val::Px(dpad_btn),
-                                        height: Val::Px(dpad_btn),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        border: UiRect::all(Val::Px(1.4)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(bg),
-                                    BorderColor(border_col),
-                                ))
-                                .with_children(|t| {
-                                    t.spawn((
-                                        Text::new(lbl),
-                                        font.style(if diagonal { 13.0 } else { 16.0 }),
-                                        TextColor(Color::srgba(
-                                            0.95,
-                                            0.99,
-                                            1.0,
-                                            if diagonal { 0.55 } else { 0.92 },
-                                        )),
-                                    ));
-                                });
-                            };
                             grid.spawn(Node {
                                 flex_direction: FlexDirection::Row,
                                 column_gap: Val::Px(4.0),
@@ -2369,11 +2367,7 @@ pub fn spawn_awakening_ui(mut commands: Commands, font: Res<UiFont>, session: Re
                                 &font,
                                 &format!(
                                     "{} #{next_subj:03}",
-                                    tr(
-                                        lang,
-                                        "写入墙角涂鸦并以新受试者苏醒",
-                                        "ARCHIVE & WAKE AS"
-                                    )
+                                    tr(lang, "写入墙角涂鸦并以新受试者苏醒", "ARCHIVE & WAKE AS")
                                 ),
                                 UiAction::CommitArchiveAndRestart,
                                 Color::srgb(0.68, 0.18, 0.24),
@@ -2465,9 +2459,7 @@ fn active_field_mut<'a>(
         ActiveTextField::Model => &mut session.editing_config_mut().model,
         ActiveTextField::ApiKey => &mut session.editing_config_mut().api_key,
         ActiveTextField::OAuthClientId => &mut session.editing_config_mut().oauth.client_id,
-        ActiveTextField::OAuthClientSecret => {
-            &mut session.editing_config_mut().oauth.client_secret
-        }
+        ActiveTextField::OAuthClientSecret => &mut session.editing_config_mut().oauth.client_secret,
         ActiveTextField::OAuthAuthUrl => &mut session.editing_config_mut().oauth.auth_url,
         ActiveTextField::OAuthTokenUrl => &mut session.editing_config_mut().oauth.token_url,
         ActiveTextField::OAuthManualCode => &mut session.oauth_manual_code,
@@ -3242,7 +3234,10 @@ pub fn update_dynamic_ui(
     for (label, mut text, mut color) in &mut labels {
         match *label {
             DynamicLabel::TitleDifficulty => {
-                set_text_if_changed(&mut text, &format!("DIFFICULTY: {}", edit_cfg.difficulty.label()));
+                set_text_if_changed(
+                    &mut text,
+                    &format!("DIFFICULTY: {}", edit_cfg.difficulty.label()),
+                );
             }
             DynamicLabel::TitleLogTier => {
                 set_text_if_changed(&mut text, &format!("LOG: {}", edit_cfg.log_level.label()));
@@ -3266,7 +3261,10 @@ pub fn update_dynamic_ui(
                 set_text_if_changed(&mut text, &format!("Backend: {}", edit_cfg.backend.label()));
             }
             DynamicLabel::SettingsAuthMethod => {
-                set_text_if_changed(&mut text, &format!("Auth: {}", edit_cfg.auth_method.label()));
+                set_text_if_changed(
+                    &mut text,
+                    &format!("Auth: {}", edit_cfg.auth_method.label()),
+                );
             }
             DynamicLabel::SettingsVision => {
                 set_text_if_changed(
@@ -3291,7 +3289,10 @@ pub fn update_dynamic_ui(
                     format!("token={}", redact_secret(&edit_cfg.oauth.access_token))
                 };
                 let next = if let Some((url, code)) = &session.oauth_device_prompt {
-                    format!("{} | CODE: {} @ {} ({})", session.oauth_status, code, url, tok)
+                    format!(
+                        "{} | CODE: {} @ {} ({})",
+                        session.oauth_status, code, url, tok
+                    )
                 } else {
                     format!("{} ({})", session.oauth_status, tok)
                 };
@@ -3464,7 +3465,11 @@ pub fn update_dynamic_ui(
             }
             DynamicLabel::JudgeStatus => {
                 let next = if cam_state.awaiting_ai_judge {
-                    tr(lang, "正在交由 A.R.I.A. / AI 裁判裁决...", "Consulting AI Judge...")
+                    tr(
+                        lang,
+                        "正在交由 A.R.I.A. / AI 裁判裁决...",
+                        "Consulting AI Judge...",
+                    )
                 } else {
                     tr(
                         lang,
@@ -3479,7 +3484,12 @@ pub fn update_dynamic_ui(
                 let next = if focused {
                     format!("{}{}_", cam_state.reason_input, session.ime_preedit)
                 } else if cam_state.reason_input.is_empty() {
-                    tr(lang, "（点此输入补充理由）", "(tap to type optional reason)").to_string()
+                    tr(
+                        lang,
+                        "（点此输入补充理由）",
+                        "(tap to type optional reason)",
+                    )
+                    .to_string()
                 } else {
                     cam_state.reason_input.clone()
                 };

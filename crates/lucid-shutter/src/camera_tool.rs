@@ -471,11 +471,7 @@ pub fn apply_accepted_flaw(
     evidence: FlawEvidence,
 ) {
     let zh = session.config.language == Language::Chinese;
-    if session
-        .progress
-        .captured_keys
-        .contains(&evidence.dedup_key)
-    {
+    if session.progress.captured_keys.contains(&evidence.dedup_key) {
         cam_state.pending_capture = None;
         cam_state.awaiting_ai_judge = false;
         toast.show(

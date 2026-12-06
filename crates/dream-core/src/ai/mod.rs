@@ -414,7 +414,12 @@ fn extract_gemini_text(parsed: &Value) -> Result<String, AiError> {
     if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
         let joined = parts
             .iter()
-            .filter(|part| !part.get("thought").and_then(Value::as_bool).unwrap_or(false))
+            .filter(|part| {
+                !part
+                    .get("thought")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
             .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n");

@@ -194,7 +194,10 @@ pub fn evaluate_capture_hybrid(
             dedup_key: weave_key,
             category: FlawCategory::WeavingGlitch,
             title: if zh {
-                format!("未完成梦境接缝 ({}, {})", snapshot.chunk.x, snapshot.chunk.z)
+                format!(
+                    "未完成梦境接缝 ({}, {})",
+                    snapshot.chunk.x, snapshot.chunk.z
+                )
             } else {
                 format!(
                     "Unfinished Dream Seam ({}, {})",
@@ -255,10 +258,7 @@ pub fn evaluate_capture_hybrid(
     // 3) Physical / spatial anomalies (gravity, ceiling stairs, backwards clock, Escher tilt).
     if snapshot.prop_anomaly.is_physical_anomaly() {
         let title = if zh {
-            format!(
-                "物理违常 ({}, {})",
-                snapshot.chunk.x, snapshot.chunk.z
-            )
+            format!("物理违常 ({}, {})", snapshot.chunk.x, snapshot.chunk.z)
         } else {
             snapshot
                 .prop_kind

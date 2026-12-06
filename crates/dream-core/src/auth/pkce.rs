@@ -89,8 +89,8 @@ pub fn percent_decode(input: &str) -> String {
 
 /// Prepare a full PKCE authorization URL from the player's `OAuthConfig`.
 pub fn build_pkce_session(cfg: &OAuthConfig) -> Result<PkceSession, String> {
-    let auth_url = validate_endpoint_url(&cfg.auth_url)
-        .map_err(|e| format!("Invalid OAuth Auth URL: {e}"))?;
+    let auth_url =
+        validate_endpoint_url(&cfg.auth_url).map_err(|e| format!("Invalid OAuth Auth URL: {e}"))?;
     let _ = validate_endpoint_url(&cfg.token_url)
         .map_err(|e| format!("Invalid OAuth Token URL: {e}"))?;
 

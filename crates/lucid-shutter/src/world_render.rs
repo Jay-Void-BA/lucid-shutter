@@ -940,11 +940,7 @@ pub fn sync_dream_chunks(
     }
 }
 
-fn spawn_pending_void_chunk(
-    commands: &mut Commands,
-    coord: ChunkCoord,
-    assets: &ProceduralAssets,
-) {
+fn spawn_pending_void_chunk(commands: &mut Commands, coord: ChunkCoord, assets: &ProceduralAssets) {
     let [cx, cz] = coord.world_center();
     let half = CHUNK_SIZE * 0.5;
 
@@ -1223,15 +1219,7 @@ fn spawn_blueprint_chunk(
 
         for (idx, prop) in bp.props.iter().enumerate() {
             spawn_prop_geometry(
-                parent,
-                coord,
-                idx,
-                prop,
-                bp.theme,
-                is_weaving,
-                is_escher,
-                hint_glow,
-                assets,
+                parent, coord, idx, prop, bp.theme, is_weaving, is_escher, hint_glow, assets,
             );
         }
 
@@ -1470,7 +1458,10 @@ fn spawn_prop_geometry(
         assets.weaving_mat.clone()
     } else if has_clue {
         assets.clue_mat.clone()
-    } else if matches!(theme, RoomTheme::Poolroom | RoomTheme::FluorescentHall | RoomTheme::CheckeredAtrium) {
+    } else if matches!(
+        theme,
+        RoomTheme::Poolroom | RoomTheme::FluorescentHall | RoomTheme::CheckeredAtrium
+    ) {
         assets.mats_for(theme).wall.clone()
     } else {
         assets.concrete_prop_mat.clone()
@@ -1478,7 +1469,10 @@ fn spawn_prop_geometry(
 
     // Unscaled local-space center offset & half-extents (OBB raycast accounts for live rotation & scale!)
     let (center_offset, half_extents) = match prop.kind {
-        PropKind::Pillar => (Vec3::new(0.0, WALL_HEIGHT * 0.5, 0.0), Vec3::new(0.55, WALL_HEIGHT * 0.5, 0.55)),
+        PropKind::Pillar => (
+            Vec3::new(0.0, WALL_HEIGHT * 0.5, 0.0),
+            Vec3::new(0.55, WALL_HEIGHT * 0.5, 0.55),
+        ),
         PropKind::Chair => (Vec3::new(0.0, 0.56, 0.0), Vec3::new(0.45, 0.62, 0.45)),
         PropKind::Desk => (Vec3::new(0.0, 0.42, 0.0), Vec3::new(0.85, 0.52, 0.55)),
         PropKind::PoolLadder => (Vec3::new(0.0, 1.1, 0.0), Vec3::new(0.45, 1.15, 0.35)),

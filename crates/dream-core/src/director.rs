@@ -456,8 +456,14 @@ mod tests {
         let mut director =
             DreamDirector::new(12, Difficulty::Liminal, Language::English, arch.clone());
         let west_nb = ChunkCoord::new(1, 0);
-        let mut west_bp =
-            generate_procedural_chunk(west_nb, 12, Difficulty::Liminal, 0, Language::English, &arch);
+        let mut west_bp = generate_procedural_chunk(
+            west_nb,
+            12,
+            Difficulty::Liminal,
+            0,
+            Language::English,
+            &arch,
+        );
         west_bp.doors.east = false;
         director.chunks.insert(
             west_nb,
