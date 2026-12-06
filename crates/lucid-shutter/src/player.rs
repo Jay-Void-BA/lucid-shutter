@@ -140,7 +140,7 @@ pub fn read_mobile_touch_input(
     session: Res<GameSession>,
     mut cam_state: ResMut<LucidCameraState>,
     mut touch_events: EventReader<TouchInput>,
-    mut touch: ResMut<TouchControls>,
+    touch: ResMut<TouchControls>,
     windows: Query<&Window, With<PrimaryWindow>>,
     zones: Query<(
         &TouchZoneMarker,
@@ -149,6 +149,7 @@ pub fn read_mobile_touch_input(
         &ViewVisibility,
     )>,
 ) {
+    let touch = touch.into_inner();
     touch.look_delta = Vec2::ZERO;
     if touch.hud_touch_debounce > 0.0 {
         touch.hud_touch_debounce = (touch.hud_touch_debounce - time.delta_secs()).max(0.0);

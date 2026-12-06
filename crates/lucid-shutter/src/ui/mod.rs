@@ -1,8 +1,7 @@
-use bevy::input::ime::Ime;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
+use bevy::window::{Ime, PrimaryWindow};
 use dream_core::auth::{
     save_player_config, save_subject_archive, AiBackendKind, AuthMethod, PlayerAiConfig,
 };
@@ -394,6 +393,7 @@ pub fn setup_persistent_overlays(
                         );
                         spawn_btn(
                             btns,
+                            &font,
                             "CLEAR",
                             UiAction::ClearLogs,
                             Color::srgb(0.32, 0.16, 0.18),
@@ -402,6 +402,7 @@ pub fn setup_persistent_overlays(
                         );
                         spawn_btn(
                             btns,
+                            &font,
                             "X",
                             UiAction::ToggleLogPanel,
                             Color::srgb(0.20, 0.22, 0.26),
