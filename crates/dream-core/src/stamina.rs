@@ -131,15 +131,21 @@ impl HumanStamina {
             self.exhausted = false;
         }
 
-        // Update physiological heart rate (fast rise under sprint, slower aerobic cooldown).
+        // Update physiological heart rate (fast rise under sprint, slower aerobic cooldown,
+        // and elevated lingering pulse while exhausted).
         let resting_bpm = 68.0 + pressure * 18.0;
+        let exhausted_floor = if self.exhausted { 34.0 } else { 0.0 };
         let target_bpm = match actual {
             MovementEffort::Sprinting => 168.0 + (1.0 - self.ratio()) * 14.0,
-            MovementEffort::Walking => resting_bpm + 22.0 + (1.0 - self.ratio()) * 20.0,
-            MovementEffort::Idle => resting_bpm + (1.0 - self.ratio()) * 18.0,
+            MovementEffort::Walking => {
+                resting_bpm + 22.0 + (1.0 - self.ratio()) * 20.0 + exhausted_floor
+            }
+            MovementEffort::Idle => resting_bpm + (1.0 - self.ratio()) * 18.0 + exhausted_floor,
         };
         let bpm_rate = if target_bpm > self.heart_rate_bpm {
             1.65
+        } else if self.exhausted {
+            0.25
         } else {
             0.55
         };
