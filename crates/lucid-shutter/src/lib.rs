@@ -1,11 +1,11 @@
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use dream_core::build_http_client;
-use dream_core::Difficulty;
 use dream_core::logging::log_event;
 use dream_core::logging::LogLevel;
 use dream_core::logging::MaintenanceLogger;
 use dream_core::stamina::HumanStamina;
+use dream_core::Difficulty;
 
 #[derive(Resource)]
 struct SkeletonState {
