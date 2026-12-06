@@ -299,7 +299,10 @@ pub async fn exchange_code_for_token(
         log_event(
             LogLevel::Info,
             "oauth",
-            format!("OpenRouter PKCE succeeded (token={})", redact_secret(&parsed.key)),
+            format!(
+                "OpenRouter PKCE succeeded (token={})",
+                redact_secret(&parsed.key)
+            ),
         );
         return Ok(OAuthTokenResult {
             access_token: parsed.key,
@@ -345,7 +348,10 @@ pub async fn exchange_code_for_token(
     log_event(
         LogLevel::Info,
         "oauth",
-        format!("OAuth PKCE token acquired (token={})", redact_secret(&access_token)),
+        format!(
+            "OAuth PKCE token acquired (token={})",
+            redact_secret(&access_token)
+        ),
     );
     Ok(OAuthTokenResult {
         access_token,

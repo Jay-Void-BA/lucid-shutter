@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::blueprint::{ChunkBlueprint, ChunkCoord};
 use crate::logging::{log_event, LogLevel};
 use crate::procedural::{generate_procedural_chunk, mutate_chunk_behind_back};
-use crate::{CHUNK_SIZE, Difficulty};
+use crate::{Difficulty, CHUNK_SIZE};
 
 /// Visual & logical lifecycle state of a single dream chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -353,7 +353,11 @@ mod tests {
             ManagedChunk {
                 coord: back_coord,
                 lifecycle: ChunkLifecycle::Settled,
-                blueprint: Some(generate_procedural_chunk(back_coord, 55, Difficulty::Liminal)),
+                blueprint: Some(generate_procedural_chunk(
+                    back_coord,
+                    55,
+                    Difficulty::Liminal,
+                )),
                 mutated_count: 0,
                 last_mutation_note: None,
                 dirty_render: false,

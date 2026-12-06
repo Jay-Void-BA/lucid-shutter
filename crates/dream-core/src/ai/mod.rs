@@ -181,13 +181,19 @@ impl AiService {
         }
         if base.contains("openrouter.ai") {
             req = req
-                .header("HTTP-Referer", "https://github.com/Jay-Void-BA/lucid-shutter")
+                .header(
+                    "HTTP-Referer",
+                    "https://github.com/Jay-Void-BA/lucid-shutter",
+                )
                 .header("X-Title", "Lucid Shutter");
         }
 
         let resp = req.send().await.map_err(|e| AiError::Http(e.to_string()))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| AiError::Http(e.to_string()))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| AiError::Http(e.to_string()))?;
         if !status.is_success() {
             return Err(AiError::ProviderStatus {
                 status: status.as_u16(),
@@ -249,7 +255,10 @@ impl AiService {
 
         let resp = req.send().await.map_err(|e| AiError::Http(e.to_string()))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| AiError::Http(e.to_string()))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| AiError::Http(e.to_string()))?;
         if !status.is_success() {
             return Err(AiError::ProviderStatus {
                 status: status.as_u16(),
@@ -312,7 +321,10 @@ impl AiService {
 
         let resp = req.send().await.map_err(|e| AiError::Http(e.to_string()))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| AiError::Http(e.to_string()))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| AiError::Http(e.to_string()))?;
         if !status.is_success() {
             return Err(AiError::ProviderStatus {
                 status: status.as_u16(),

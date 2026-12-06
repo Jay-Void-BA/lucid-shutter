@@ -275,7 +275,9 @@ fn spawn_flaw_prop(rng: &mut StdRng, coord: ChunkCoord, difficulty: Difficulty) 
             scale: 1.0,
             text: None,
             anomaly: AnomalyKind::CeilingStaircase,
-            flaw_hint: Some("Staircase terminates directly into solid concrete ceiling".to_string()),
+            flaw_hint: Some(
+                "Staircase terminates directly into solid concrete ceiling".to_string(),
+            ),
         },
         2 => PropSpec {
             id: format!("flaw_clock_{}_{}", coord.x, coord.z),

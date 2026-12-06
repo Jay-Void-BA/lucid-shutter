@@ -171,7 +171,10 @@ pub fn evaluate_capture_hybrid(
             index: next_index,
             dedup_key: format!("weave:{}:{}", snapshot.chunk.x, snapshot.chunk.z),
             category: FlawCategory::WeavingGlitch,
-            title: format!("Unfinished Dream Seam ({}, {})", snapshot.chunk.x, snapshot.chunk.z),
+            title: format!(
+                "Unfinished Dream Seam ({}, {})",
+                snapshot.chunk.x, snapshot.chunk.z
+            ),
             dream_comment: "Caught the dreamer mid-render before the walls could solidify."
                 .to_string(),
             captured_at_secs: elapsed_secs,
@@ -212,7 +215,10 @@ pub fn evaluate_capture_hybrid(
             index: next_index,
             dedup_key: key,
             category: FlawCategory::NonEuclideanMutation,
-            title: format!("Non-Euclidean Rewrite ({}, {})", snapshot.chunk.x, snapshot.chunk.z),
+            title: format!(
+                "Non-Euclidean Rewrite ({}, {})",
+                snapshot.chunk.x, snapshot.chunk.z
+            ),
             dream_comment: comment,
             captured_at_secs: elapsed_secs,
             judged_by_ai: false,
