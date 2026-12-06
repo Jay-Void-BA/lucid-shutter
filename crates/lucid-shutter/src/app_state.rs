@@ -189,6 +189,7 @@ pub struct GameSession {
     pub ime_request_nonce: u64,
     pub prev_ime_nonce: u64,
     pub ime_preedit: String,
+    #[allow(dead_code)]
     pub android_ime_prev_text: String,
     pub show_virtual_kb: bool,
     pub virtual_kb_shift: bool,

@@ -2493,7 +2493,7 @@ fn default_field_for_context(
 
 /// Handle global hotkeys (`F3`, `T`, `Esc`, `Enter`), OS IME (`Ime::Commit`/`Preedit` without
 /// double-typing!), and hardware `KeyboardInput`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn handle_ui_keyboard_and_ime(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
