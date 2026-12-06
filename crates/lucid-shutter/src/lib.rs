@@ -166,20 +166,26 @@ pub fn run_app() {
         .add_systems(
             Update,
             (
-                sync_responsive_ui_scale,
-                attach_handheld_camera,
-                read_mobile_touch_input,
-                handle_ui_keyboard_and_ime,
-                handle_ui_buttons,
-                drain_runtime_bridge_events,
-                update_player_and_dream,
-                update_weeping_props,
-                update_lucid_camera,
-                sync_cursor_lock,
-                sync_dream_chunks,
-                animate_dream_world,
-                sync_mobile_ime,
-                update_dynamic_ui,
+                (
+                    sync_responsive_ui_scale,
+                    attach_handheld_camera,
+                    read_mobile_touch_input,
+                    handle_ui_keyboard_and_ime,
+                    handle_ui_buttons,
+                    drain_runtime_bridge_events,
+                    update_player_and_dream,
+                )
+                    .chain(),
+                (
+                    update_weeping_props,
+                    update_lucid_camera,
+                    sync_cursor_lock,
+                    sync_dream_chunks,
+                    animate_dream_world,
+                    sync_mobile_ime,
+                    update_dynamic_ui,
+                )
+                    .chain(),
             )
                 .chain(),
         )
