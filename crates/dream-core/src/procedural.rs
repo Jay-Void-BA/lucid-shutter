@@ -1,3 +1,5 @@
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -167,7 +169,7 @@ pub fn generate_procedural_chunk(
             id: "origin_ladder".to_string(),
             kind: PropKind::PoolLadder,
             pos: [-3.4, 0.0, 2.2],
-            rot_y: 1.57,
+            rot_y: FRAC_PI_2,
             scale: 1.0,
             text: None,
             anomaly: AnomalyKind::None,
@@ -197,7 +199,7 @@ pub fn generate_procedural_chunk(
             id: format!("decor_{}_{}", coord.x, coord.z),
             kind: extra_kind,
             pos: [rng.gen_range(1.6..3.6), 0.0, rng.gen_range(1.2..3.4)],
-            rot_y: rng.gen_range(0.0..6.28),
+            rot_y: rng.gen_range(0.0..TAU),
             scale: 1.0,
             text: None,
             anomaly: AnomalyKind::None,
@@ -271,7 +273,7 @@ fn spawn_flaw_prop(rng: &mut StdRng, coord: ChunkCoord, difficulty: Difficulty) 
             id: format!("flaw_stairs_{}_{}", coord.x, coord.z),
             kind: PropKind::Staircase,
             pos: [2.4, 0.0, 0.0],
-            rot_y: 1.57,
+            rot_y: FRAC_PI_2,
             scale: 1.0,
             text: None,
             anomaly: AnomalyKind::CeilingStaircase,
@@ -329,7 +331,7 @@ pub fn mutate_chunk_behind_back(
                 id: format!("shift_door_{}_{}_{}", coord.x, coord.z, mutation_index),
                 kind: PropKind::DoorFrame,
                 pos: [rng.gen_range(-2.2..2.2), 0.0, rng.gen_range(-2.2..2.2)],
-                rot_y: rng.gen_range(0.0..3.14),
+                rot_y: rng.gen_range(0.0..PI),
                 scale: 1.05,
                 text: Some("DOORWAY THAT WAS NOT HERE BEFORE".to_string()),
                 anomaly: AnomalyKind::NonEuclideanShift,
@@ -342,7 +344,7 @@ pub fn mutate_chunk_behind_back(
                 id: format!("shift_exit_{}_{}_{}", coord.x, coord.z, mutation_index),
                 kind: PropKind::ExitSign,
                 pos: [0.0, 2.75, 2.2],
-                rot_y: 3.14,
+                rot_y: PI,
                 scale: 1.1,
                 text: Some("EXIT MOVED WHILE YOU LOOKED AWAY".to_string()),
                 anomaly: AnomalyKind::NonEuclideanShift,

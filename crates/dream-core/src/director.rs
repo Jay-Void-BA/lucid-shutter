@@ -184,11 +184,8 @@ impl DreamDirector {
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let mut in_flight = self.in_flight_count();
-        for (_, coord) in candidates {
-            if in_flight >= self.max_in_flight {
-                break;
-            }
+        let available = self.max_in_flight.saturating_sub(self.in_flight_count());
+        for (_, coord) in candidates.into_iter().take(available) {
             self.chunks.insert(
                 coord,
                 ManagedChunk {
@@ -202,7 +199,6 @@ impl DreamDirector {
                 },
             );
             out.chunks_to_generate.push(coord);
-            in_flight += 1;
         }
 
         // 3) Out-of-sight Non-Euclidean behind-the-back mutation timer.
