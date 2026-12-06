@@ -10,9 +10,7 @@ mod world_render;
 
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
-use dream_core::auth::{
-    load_player_config, load_subject_archive, save_player_config, AuthMethod,
-};
+use dream_core::auth::{load_player_config, load_subject_archive, save_player_config, AuthMethod};
 use dream_core::flaw::FlawEvidence;
 use dream_core::logging::{log_event, LogLevel, MaintenanceLogger};
 

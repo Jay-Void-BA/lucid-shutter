@@ -592,7 +592,8 @@ mod tests {
     #[test]
     fn sharp_rebuttal_increases_overseer_instability() {
         let st = NarrativeState::new(42, Language::Chinese);
-        let reply = evaluate_talkback_offline(&st, "别骗了，#041 是不是我的备份？", Language::Chinese);
+        let reply =
+            evaluate_talkback_offline(&st, "别骗了，#041 是不是我的备份？", Language::Chinese);
         assert!(reply.instability_delta >= 15.0);
         assert!(!reply.dialogue.is_empty());
     }

@@ -131,13 +131,8 @@ impl AiService {
             return Err(AiError::NotConfigured);
         }
         let sys = overseer_system_prompt(cfg.language);
-        let usr = overseer_flaw_reaction_prompt(
-            subject_number,
-            act,
-            instability,
-            category,
-            flaw_title,
-        );
+        let usr =
+            overseer_flaw_reaction_prompt(subject_number, act, instability, category, flaw_title);
         let text = self.complete_prompt(cfg, &sys, &usr, None, 180).await?;
         parse_overseer_reply_resilient(&text).map_err(AiError::Parse)
     }

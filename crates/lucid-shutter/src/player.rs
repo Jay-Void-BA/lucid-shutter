@@ -142,7 +142,12 @@ pub fn read_mobile_touch_input(
     mut touch_events: EventReader<TouchInput>,
     mut touch: ResMut<TouchControls>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    zones: Query<(&TouchZoneMarker, &GlobalTransform, &ComputedNode, &ViewVisibility)>,
+    zones: Query<(
+        &TouchZoneMarker,
+        &GlobalTransform,
+        &ComputedNode,
+        &ViewVisibility,
+    )>,
 ) {
     touch.look_delta = Vec2::ZERO;
     if touch.hud_touch_debounce > 0.0 {
@@ -212,9 +217,12 @@ pub fn read_mobile_touch_input(
                             .active_fingers
                             .insert(ev.id, TouchRole::DPad { dir, sprint });
                     } else if zone == TouchZoneKind::JoystickPad {
-                        touch
-                            .active_fingers
-                            .insert(ev.id, TouchRole::Joystick { origin: ev.position });
+                        touch.active_fingers.insert(
+                            ev.id,
+                            TouchRole::Joystick {
+                                origin: ev.position,
+                            },
+                        );
                     } else {
                         // Instant multi-touch action triggers (work while moving & looking!)
                         match zone {
@@ -256,9 +264,12 @@ pub fn read_mobile_touch_input(
                         .values()
                         .any(|r| matches!(r, TouchRole::Joystick { .. } | TouchRole::DPad { .. }));
                     if scheme == TouchControlScheme::Joystick && in_move_half && !has_move_finger {
-                        touch
-                            .active_fingers
-                            .insert(ev.id, TouchRole::Joystick { origin: ev.position });
+                        touch.active_fingers.insert(
+                            ev.id,
+                            TouchRole::Joystick {
+                                origin: ev.position,
+                            },
+                        );
                     } else {
                         touch
                             .active_fingers

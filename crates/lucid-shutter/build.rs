@@ -14,7 +14,8 @@ fn main() {
         if Path::new("../../assets/icon.ico").exists() {
             let mut res = winres::WindowsResource::new();
             res.set_icon("../../assets/icon.ico");
-            res.compile().expect("failed to embed Windows icon resource");
+            res.compile()
+                .expect("failed to embed Windows icon resource");
         }
     }
 }

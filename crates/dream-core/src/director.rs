@@ -371,7 +371,14 @@ mod tests {
         bp.doors.south = false;
         director.complete_chunk_generation(north, bp);
         // Origin (0,0) has doors.north == true, so (0,-1).doors.south MUST be forced true!
-        assert!(director.chunks[&north].blueprint.as_ref().unwrap().doors.south);
+        assert!(
+            director.chunks[&north]
+                .blueprint
+                .as_ref()
+                .unwrap()
+                .doors
+                .south
+        );
     }
 
     #[test]

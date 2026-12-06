@@ -1312,8 +1312,7 @@ fn spawn_prop_geometry(
             p.spawn((
                 Mesh3d(meshes.add(Cuboid::new(0.62, 0.44, 0.08))),
                 MeshMaterial3d(assets.terminal_screen_mat.clone()),
-                Transform::from_xyz(0.0, 1.32, 0.06)
-                    .with_rotation(Quat::from_rotation_x(-0.22)),
+                Transform::from_xyz(0.0, 1.32, 0.06).with_rotation(Quat::from_rotation_x(-0.22)),
             ));
         }
         PropKind::Graffiti => {

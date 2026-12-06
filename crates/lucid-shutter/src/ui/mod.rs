@@ -8,9 +8,7 @@ use dream_core::auth::{
 };
 use dream_core::flaw::FlawCategory;
 use dream_core::logging::{log_event, redact_secret, LogLevel, MaintenanceLogger};
-use dream_core::narrative::{
-    act_title, quick_rebuttals, EndingKind, Language, SubjectArchive,
-};
+use dream_core::narrative::{act_title, quick_rebuttals, EndingKind, Language, SubjectArchive};
 use dream_core::TARGET_FLAWS;
 
 use crate::app_state::{
@@ -241,12 +239,7 @@ fn spawn_hud_top_btn(
         });
 }
 
-fn spawn_field_row(
-    parent: &mut ChildBuilder,
-    font: &UiFont,
-    title: &str,
-    field: ActiveTextField,
-) {
+fn spawn_field_row(parent: &mut ChildBuilder, font: &UiFont, title: &str, field: ActiveTextField) {
     parent
         .spawn(Node {
             flex_direction: FlexDirection::Row,
@@ -1005,7 +998,15 @@ fn spawn_settings_tab_ai(body: &mut ChildBuilder, font: &UiFont, session: &GameS
                 ("Gemini", UiAction::PresetGemini),
                 ("Claude", UiAction::PresetClaude),
             ] {
-                spawn_btn(row, font, lbl, act, Color::srgb(0.14, 0.22, 0.26), 13.0, None);
+                spawn_btn(
+                    row,
+                    font,
+                    lbl,
+                    act,
+                    Color::srgb(0.14, 0.22, 0.26),
+                    13.0,
+                    None,
+                );
             }
         });
         spawn_field_row(body, font, "Base URL:", ActiveTextField::BaseUrl);
@@ -1056,7 +1057,12 @@ fn spawn_settings_tab_ai(body: &mut ChildBuilder, font: &UiFont, session: &GameS
             );
         });
         spawn_field_row(body, font, "Client ID:", ActiveTextField::OAuthClientId);
-        spawn_field_row(body, font, "Secret (opt):", ActiveTextField::OAuthClientSecret);
+        spawn_field_row(
+            body,
+            font,
+            "Secret (opt):",
+            ActiveTextField::OAuthClientSecret,
+        );
         spawn_field_row(body, font, "Auth URL:", ActiveTextField::OAuthAuthUrl);
         spawn_field_row(body, font, "Token URL:", ActiveTextField::OAuthTokenUrl);
         spawn_field_row(body, font, "Manual Code:", ActiveTextField::OAuthManualCode);
@@ -1142,14 +1148,30 @@ fn spawn_settings_tab_controls(body: &mut ChildBuilder, font: &UiFont, session: 
             ..default()
         })
         .with_children(|row| {
-            spawn_btn(row, font, "-", minus, Color::srgb(0.24, 0.26, 0.32), 16.0, None);
+            spawn_btn(
+                row,
+                font,
+                "-",
+                minus,
+                Color::srgb(0.24, 0.26, 0.32),
+                16.0,
+                None,
+            );
             row.spawn((
                 Text::new(""),
                 font.style(14.0),
                 TextColor(Color::srgb(0.92, 0.96, 0.98)),
                 lbl_dyn,
             ));
-            spawn_btn(row, font, "+", plus, Color::srgb(0.18, 0.36, 0.42), 16.0, None);
+            spawn_btn(
+                row,
+                font,
+                "+",
+                plus,
+                Color::srgb(0.18, 0.36, 0.42),
+                16.0,
+                None,
+            );
         });
     }
 }
@@ -1204,7 +1226,13 @@ pub fn spawn_playing_hud(
     session: Res<GameSession>,
     touch: Res<TouchControls>,
 ) {
-    spawn_shared_hud(&mut commands, &font, &session, GameState::Playing, touch.show_touch_hud);
+    spawn_shared_hud(
+        &mut commands,
+        &font,
+        &session,
+        GameState::Playing,
+        touch.show_touch_hud,
+    );
 }
 
 pub fn spawn_bedroom_hud(
@@ -1213,7 +1241,13 @@ pub fn spawn_bedroom_hud(
     session: Res<GameSession>,
     touch: Res<TouchControls>,
 ) {
-    spawn_shared_hud(&mut commands, &font, &session, GameState::Bedroom, touch.show_touch_hud);
+    spawn_shared_hud(
+        &mut commands,
+        &font,
+        &session,
+        GameState::Bedroom,
+        touch.show_touch_hud,
+    );
 }
 
 /// Clean Minecraft-Bedrock-inspired gameplay HUD with zero overlapping elements & true multi-touch zones.
@@ -1667,40 +1701,39 @@ fn spawn_shared_hud(
                             ..default()
                         })
                         .with_children(|grid| {
-                            let dpad_cell = |row: &mut ChildBuilder,
-                                             lbl: &str,
-                                             zone: Option<TouchZoneKind>| {
-                                let mut c = row.spawn((
-                                    Node {
-                                        width: Val::Px(dpad_btn),
-                                        height: Val::Px(dpad_btn),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        border: UiRect::all(Val::Px(if zone.is_some() {
-                                            1.5
+                            let dpad_cell =
+                                |row: &mut ChildBuilder, lbl: &str, zone: Option<TouchZoneKind>| {
+                                    let mut c = row.spawn((
+                                        Node {
+                                            width: Val::Px(dpad_btn),
+                                            height: Val::Px(dpad_btn),
+                                            justify_content: JustifyContent::Center,
+                                            align_items: AlignItems::Center,
+                                            border: UiRect::all(Val::Px(if zone.is_some() {
+                                                1.5
+                                            } else {
+                                                0.0
+                                            })),
+                                            ..default()
+                                        },
+                                        BackgroundColor(if zone.is_some() {
+                                            Color::srgba(0.10, 0.14, 0.18, 0.52)
                                         } else {
-                                            0.0
-                                        })),
-                                        ..default()
-                                    },
-                                    BackgroundColor(if zone.is_some() {
-                                        Color::srgba(0.10, 0.14, 0.18, 0.52)
-                                    } else {
-                                        Color::NONE
-                                    }),
-                                    BorderColor(Color::srgba(0.88, 0.96, 1.0, 0.45)),
-                                ));
-                                if let Some(z) = zone {
-                                    c.insert(TouchZoneMarker(z));
-                                    c.with_children(|t| {
-                                        t.spawn((
-                                            Text::new(lbl),
-                                            font.style(16.0),
-                                            TextColor(Color::srgba(0.95, 0.99, 1.0, 0.90)),
-                                        ));
-                                    });
-                                }
-                            };
+                                            Color::NONE
+                                        }),
+                                        BorderColor(Color::srgba(0.88, 0.96, 1.0, 0.45)),
+                                    ));
+                                    if let Some(z) = zone {
+                                        c.insert(TouchZoneMarker(z));
+                                        c.with_children(|t| {
+                                            t.spawn((
+                                                Text::new(lbl),
+                                                font.style(16.0),
+                                                TextColor(Color::srgba(0.95, 0.99, 1.0, 0.90)),
+                                            ));
+                                        });
+                                    }
+                                };
                             grid.spawn(Node {
                                 flex_direction: FlexDirection::Row,
                                 column_gap: Val::Px(4.0),
@@ -1752,35 +1785,36 @@ fn spawn_shared_hud(
                 }
 
                 th.spawn(act_node).with_children(|col| {
-                    let touch_action_box = |p: &mut ChildBuilder,
-                                            lbl: &str,
-                                            zone: TouchZoneKind,
-                                            bg: Color,
-                                            dyn_lbl: Option<DynamicLabel>| {
-                        p.spawn((
-                            TouchZoneMarker(zone),
-                            Node {
-                                width: Val::Px(act_w),
-                                height: Val::Px(act_h),
-                                justify_content: JustifyContent::Center,
-                                align_items: AlignItems::Center,
-                                border: UiRect::all(Val::Px(1.8)),
-                                ..default()
-                            },
-                            BackgroundColor(bg),
-                            BorderColor(Color::srgba(0.90, 0.97, 1.0, 0.55)),
-                        ))
-                        .with_children(|t| {
-                            let mut txt = t.spawn((
-                                Text::new(lbl),
-                                font.style(15.0 * btn_scale.sqrt()),
-                                TextColor(Color::srgb(0.96, 0.99, 1.0)),
-                            ));
-                            if let Some(d) = dyn_lbl {
-                                txt.insert(d);
-                            }
-                        });
-                    };
+                    let touch_action_box =
+                        |p: &mut ChildBuilder,
+                         lbl: &str,
+                         zone: TouchZoneKind,
+                         bg: Color,
+                         dyn_lbl: Option<DynamicLabel>| {
+                            p.spawn((
+                                TouchZoneMarker(zone),
+                                Node {
+                                    width: Val::Px(act_w),
+                                    height: Val::Px(act_h),
+                                    justify_content: JustifyContent::Center,
+                                    align_items: AlignItems::Center,
+                                    border: UiRect::all(Val::Px(1.8)),
+                                    ..default()
+                                },
+                                BackgroundColor(bg),
+                                BorderColor(Color::srgba(0.90, 0.97, 1.0, 0.55)),
+                            ))
+                            .with_children(|t| {
+                                let mut txt = t.spawn((
+                                    Text::new(lbl),
+                                    font.style(15.0 * btn_scale.sqrt()),
+                                    TextColor(Color::srgb(0.96, 0.99, 1.0)),
+                                ));
+                                if let Some(d) = dyn_lbl {
+                                    txt.insert(d);
+                                }
+                            });
+                        };
 
                     touch_action_box(
                         col,
@@ -2508,9 +2542,9 @@ pub fn handle_ui_buttons(
                     (session.config.touch.button_scale + dir as f32 * 0.1).clamp(0.75, 1.35);
             }
             UiAction::AdjustTouchSens(dir) => {
-                session.config.touch.look_sensitivity =
-                    (session.config.touch.look_sensitivity + dir as f32 * 0.001)
-                        .clamp(0.002, 0.012);
+                session.config.touch.look_sensitivity = (session.config.touch.look_sensitivity
+                    + dir as f32 * 0.001)
+                    .clamp(0.002, 0.012);
             }
             UiAction::AdjustMouseSens(dir) => {
                 session.config.mouse_sensitivity =
@@ -2519,7 +2553,11 @@ pub fn handle_ui_buttons(
             UiAction::ResetArchive => {
                 session.archive = SubjectArchive::default();
                 let _ = save_subject_archive(&session.archive);
-                toast.show("Subject Archive reset to #042", Color::srgb(0.6, 0.9, 1.0), 3.0);
+                toast.show(
+                    "Subject Archive reset to #042",
+                    Color::srgb(0.6, 0.9, 1.0),
+                    3.0,
+                );
             }
             UiAction::FocusField(field) => {
                 session.active_field = Some(field);
@@ -2736,7 +2774,10 @@ fn dispatch_talkback(
     log_event(
         LogLevel::Info,
         "comms",
-        format!("Subject #{:03} replied: {msg}", session.narrative.subject_number),
+        format!(
+            "Subject #{:03} replied: {msg}",
+            session.narrative.subject_number
+        ),
     );
     bridge.spawn_overseer_talkback(
         session.config.clone(),
@@ -3004,8 +3045,12 @@ pub fn update_dynamic_ui(
             }
             DynamicLabel::JudgeStatus => {
                 text.0 = if cam_state.awaiting_ai_judge {
-                    tr(lang, "正在交由 A.R.I.A. / AI 裁判裁决...", "Consulting AI Judge...")
-                        .to_string()
+                    tr(
+                        lang,
+                        "正在交由 A.R.I.A. / AI 裁判裁决...",
+                        "Consulting AI Judge...",
+                    )
+                    .to_string()
                 } else {
                     tr(
                         lang,
@@ -3020,7 +3065,12 @@ pub fn update_dynamic_ui(
                 text.0 = if focused {
                     format!("{}{}_", cam_state.reason_input, session.ime_preedit)
                 } else if cam_state.reason_input.is_empty() {
-                    tr(lang, "（点此输入补充理由）", "(tap to type optional reason)").to_string()
+                    tr(
+                        lang,
+                        "（点此输入补充理由）",
+                        "(tap to type optional reason)",
+                    )
+                    .to_string()
                 } else {
                     cam_state.reason_input.clone()
                 };
