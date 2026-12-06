@@ -149,7 +149,10 @@ impl GameSession {
     }
 
     pub fn start_fresh_dream(&mut self) {
-        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.seed = self
+            .seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.director = DreamDirector::new(self.seed, self.config.difficulty);
         self.stamina = HumanStamina::new();
         self.progress = DreamRunProgress::new();

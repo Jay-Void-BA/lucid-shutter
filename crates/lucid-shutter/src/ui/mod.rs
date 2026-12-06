@@ -545,7 +545,11 @@ pub fn spawn_settings_ui(mut commands: Commands, session: Res<GameSession>) {
                 });
 
                 spawn_field_row(card, "OAuth Client ID:", ActiveTextField::OAuthClientId);
-                spawn_field_row(card, "Client Secret (opt):", ActiveTextField::OAuthClientSecret);
+                spawn_field_row(
+                    card,
+                    "Client Secret (opt):",
+                    ActiveTextField::OAuthClientSecret,
+                );
                 spawn_field_row(card, "OAuth Auth URL:", ActiveTextField::OAuthAuthUrl);
                 spawn_field_row(card, "OAuth Token URL:", ActiveTextField::OAuthTokenUrl);
                 spawn_field_row(card, "OAuth Scope:", ActiveTextField::OAuthScope);
@@ -824,27 +828,25 @@ fn spawn_shared_hud(commands: &mut Commands, scope: GameState, show_touch: bool)
 
             // Bedroom hidden 6th flaw epilogue banner
             if scope == GameState::Bedroom {
-                root.spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        top: Val::Px(88.0),
-                        left: Val::Percent(20.0),
-                        width: Val::Percent(60.0),
-                        justify_content: JustifyContent::Center,
-                        ..default()
-                    },
-                ))
-                .with_children(|b| {
-                    b.spawn((
-                        Text::new(""),
-                        TextFont {
-                            font_size: 20.0,
-                            ..default()
-                        },
-                        TextColor(Color::srgb(1.0, 0.32, 0.38)),
-                        DynamicLabel::BedroomEpilogue,
-                    ));
-                });
+                root.spawn((Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(88.0),
+                    left: Val::Percent(20.0),
+                    width: Val::Percent(60.0),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                },))
+                    .with_children(|b| {
+                        b.spawn((
+                            Text::new(""),
+                            TextFont {
+                                font_size: 20.0,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(1.0, 0.32, 0.38)),
+                            DynamicLabel::BedroomEpilogue,
+                        ));
+                    });
             }
 
             // Mobile Touch Controls HUD (auto-visible on Android/iOS or on first touch)
@@ -1164,7 +1166,11 @@ pub fn spawn_awakening_ui(mut commands: Commands, session: Res<GameSession>) {
                 })
                 .with_children(|list| {
                     for ev in &session.progress.evidences {
-                        let judge_badge = if ev.judged_by_ai { "[AI JUDGE]" } else { "[SENSOR]" };
+                        let judge_badge = if ev.judged_by_ai {
+                            "[AI JUDGE]"
+                        } else {
+                            "[SENSOR]"
+                        };
                         list.spawn((
                             Node {
                                 padding: UiRect::all(Val::Px(8.0)),
@@ -1331,7 +1337,11 @@ pub fn handle_ui_buttons(
                 session.config.log_level = next;
                 MaintenanceLogger::global().set_min_level(next);
                 log_panel.filter_tier = next;
-                log_event(LogLevel::Info, "logging", format!("switched tier to {}", next.label()));
+                log_event(
+                    LogLevel::Info,
+                    "logging",
+                    format!("switched tier to {}", next.label()),
+                );
                 let _ = save_player_config(&session.config);
             }
             UiAction::CycleBackend => {
@@ -1523,12 +1533,7 @@ fn clear_dream_world_entities(
     }
 }
 
-fn apply_api_preset(
-    cfg: &mut PlayerAiConfig,
-    backend: AiBackendKind,
-    base_url: &str,
-    model: &str,
-) {
+fn apply_api_preset(cfg: &mut PlayerAiConfig, backend: AiBackendKind, base_url: &str, model: &str) {
     cfg.backend = backend;
     cfg.auth_method = AuthMethod::ApiKey;
     cfg.base_url = base_url.to_string();
@@ -1644,10 +1649,16 @@ pub fn update_dynamic_ui(
                 let tok = if session.config.oauth.access_token.is_empty() {
                     "no token".to_string()
                 } else {
-                    format!("token={}", redact_secret(&session.config.oauth.access_token))
+                    format!(
+                        "token={}",
+                        redact_secret(&session.config.oauth.access_token)
+                    )
                 };
                 if let Some((url, code)) = &session.oauth_device_prompt {
-                    text.0 = format!("{} | CODE: {} @ {} ({})", session.oauth_status, code, url, tok);
+                    text.0 = format!(
+                        "{} | CODE: {} @ {} ({})",
+                        session.oauth_status, code, url, tok
+                    );
                 } else {
                     text.0 = format!("{} ({})", session.oauth_status, tok);
                 }

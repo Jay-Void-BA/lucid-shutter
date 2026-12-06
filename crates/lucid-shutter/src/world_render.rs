@@ -247,12 +247,7 @@ pub fn sync_dream_chunks(
             let lifecycle = chunk.lifecycle;
             let bp = chunk.blueprint.clone();
             match bp {
-                None => spawn_pending_void_chunk(
-                    &mut commands,
-                    coord,
-                    &assets,
-                    &mut meshes,
-                ),
+                None => spawn_pending_void_chunk(&mut commands, coord, &assets, &mut meshes),
                 Some(blueprint) => spawn_blueprint_chunk(
                     &mut commands,
                     coord,
@@ -487,15 +482,7 @@ fn spawn_blueprint_chunk(
         // Spawn every procedural prop and embedded anomaly
         for (idx, prop) in bp.props.iter().enumerate() {
             spawn_prop_geometry(
-                parent,
-                coord,
-                idx,
-                prop,
-                is_weaving,
-                hint_glow,
-                assets,
-                meshes,
-                materials,
+                parent, coord, idx, prop, is_weaving, hint_glow, assets, meshes, materials,
             );
         }
 
@@ -534,25 +521,22 @@ fn spawn_cardinal_wall(
     let seg_len = (CHUNK_SIZE - door_w) * 0.5;
     let seg_offset = (door_w + seg_len) * 0.5;
 
-    let spawn_box = |p: &mut ChildBuilder,
-                     m: &mut Assets<Mesh>,
-                     local: Vec3,
-                     size: Vec3,
-                     collide: bool| {
-        let mut ent = p.spawn((
-            Mesh3d(m.add(Cuboid::new(size.x, size.y, size.z))),
-            MeshMaterial3d(mat.clone()),
-            Transform::from_translation(local),
-        ));
-        if collide {
-            let wx = chunk_center.x + local.x;
-            let wz = chunk_center.y + local.z;
-            ent.insert(WallCollider {
-                min: Vec2::new(wx - size.x * 0.5, wz - size.z * 0.5),
-                max: Vec2::new(wx + size.x * 0.5, wz + size.z * 0.5),
-            });
-        }
-    };
+    let spawn_box =
+        |p: &mut ChildBuilder, m: &mut Assets<Mesh>, local: Vec3, size: Vec3, collide: bool| {
+            let mut ent = p.spawn((
+                Mesh3d(m.add(Cuboid::new(size.x, size.y, size.z))),
+                MeshMaterial3d(mat.clone()),
+                Transform::from_translation(local),
+            ));
+            if collide {
+                let wx = chunk_center.x + local.x;
+                let wz = chunk_center.y + local.z;
+                ent.insert(WallCollider {
+                    min: Vec2::new(wx - size.x * 0.5, wz - size.z * 0.5),
+                    max: Vec2::new(wx + size.x * 0.5, wz + size.z * 0.5),
+                });
+            }
+        };
 
     match side {
         0 | 1 => {
@@ -772,7 +756,8 @@ fn spawn_prop_geometry(
                 p.spawn((
                     Mesh3d(meshes.add(Cylinder::new(0.025, 0.56))),
                     MeshMaterial3d(assets.metal_mat.clone()),
-                    Transform::from_xyz(0.0, y, 0.0).with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
+                    Transform::from_xyz(0.0, y, 0.0)
+                        .with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
                 ));
             }
         }

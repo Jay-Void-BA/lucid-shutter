@@ -247,15 +247,19 @@ pub fn fire_lucid_shutter(
         .map(|t| t.chunk)
         .unwrap_or(session.current_chunk);
     let managed = session.director.chunks.get(&chunk_coord);
-    let chunk_state = managed.map(|c| c.lifecycle).unwrap_or(ChunkLifecycle::Pending);
+    let chunk_state = managed
+        .map(|c| c.lifecycle)
+        .unwrap_or(ChunkLifecycle::Pending);
     let chunk_was_mutated = managed.map(|c| c.mutated_count > 0).unwrap_or(false);
     let ambient_note = managed
         .and_then(|c| c.blueprint.as_ref())
         .map(|b| b.ambient_note.clone())
         .unwrap_or_else(|| session.current_ambient.clone());
 
-    let default_tag = if matches!(chunk_state, ChunkLifecycle::Pending | ChunkLifecycle::Weaving { .. })
-    {
+    let default_tag = if matches!(
+        chunk_state,
+        ChunkLifecycle::Pending | ChunkLifecycle::Weaving { .. }
+    ) {
         FlawCategory::WeavingGlitch
     } else if let Some(ref t) = hit {
         match t.anomaly {
@@ -455,9 +459,7 @@ pub fn apply_rejected_flaw(
         );
     } else {
         toast.show(
-            format!(
-                "FALSE CAPTURE (+{assimilation_added:.0}% Assimilation): {dream_comment}"
-            ),
+            format!("FALSE CAPTURE (+{assimilation_added:.0}% Assimilation): {dream_comment}"),
             Color::srgb(1.0, 0.40, 0.42),
             4.2,
         );

@@ -300,7 +300,10 @@ pub fn update_player_and_dream(
         log_event(
             LogLevel::Debug,
             "stamina",
-            format!("player exhausted (hr={:.0} BPM)", session.stamina.heart_rate_bpm),
+            format!(
+                "player exhausted (hr={:.0} BPM)",
+                session.stamina.heart_rate_bpm
+            ),
         );
     }
 
@@ -365,7 +368,12 @@ pub fn update_player_and_dream(
 
     rig_tf.translation.x = next_x;
     rig_tf.translation.z = next_z;
-    rig_tf.translation.y = 1.68 + if is_moving { rig.bob_phase.sin() * 0.045 } else { 0.0 };
+    rig_tf.translation.y = 1.68
+        + if is_moving {
+            rig.bob_phase.sin() * 0.045
+        } else {
+            0.0
+        };
     rig_tf.rotation = Quat::from_rotation_y(rig.yaw);
 
     // 5) Camera pitch + physiological breathing sway + zoom/backlash FOV & fog
@@ -455,7 +463,10 @@ pub fn update_player_and_dream(
             log_event(
                 LogLevel::Info,
                 "world",
-                format!("something shifted behind you in room ({}, {})", coord.x, coord.z),
+                format!(
+                    "something shifted behind you in room ({}, {})",
+                    coord.x, coord.z
+                ),
             );
         }
 
