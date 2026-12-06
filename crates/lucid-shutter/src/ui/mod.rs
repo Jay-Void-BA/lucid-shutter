@@ -1,9 +1,7 @@
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
-use dream_core::auth::{
-    save_player_config, AiBackendKind, AuthMethod, OAuthPreset, PlayerAiConfig,
-};
+use dream_core::auth::{save_player_config, AiBackendKind, AuthMethod, PlayerAiConfig};
 use dream_core::flaw::{AwakeningKind, FlawCategory};
 use dream_core::logging::{log_event, redact_secret, LogLevel, MaintenanceLogger};
 use dream_core::TARGET_FLAWS;
@@ -101,9 +99,6 @@ pub struct LogOverlayRoot;
 
 #[derive(Component)]
 pub struct FieldButtonMarker(pub ActiveTextField);
-
-#[derive(Component)]
-pub struct TagButtonMarker(pub FlawCategory);
 
 fn spawn_btn(
     parent: &mut ChildBuilder,
@@ -1002,14 +997,13 @@ pub fn spawn_judging_modal(mut commands: Commands, cam_state: Res<LucidCameraSta
                         FlawCategory::NonEuclideanMutation,
                         FlawCategory::SemanticViolation,
                     ] {
-                        let id = spawn_btn(
+                        spawn_btn(
                             row,
                             cat.label(),
                             UiAction::SelectTag(cat),
                             Color::srgb(0.14, 0.24, 0.30),
                             None,
                         );
-                        row.commands().entity(id).insert(TagButtonMarker(cat));
                     }
                 });
 
@@ -1603,8 +1597,9 @@ pub fn update_dynamic_ui(
     >,
     mut field_borders: Query<(&FieldButtonMarker, &mut BorderColor), Without<BacklashOverlay>>,
     mut tag_bgs: Query<
-        (&TagButtonMarker, &mut BackgroundColor),
+        (&UiAction, &mut BackgroundColor),
         (
+            With<Button>,
             Without<StaminaBarFill>,
             Without<ShutterFlashOverlay>,
             Without<BacklashOverlay>,
@@ -1846,12 +1841,14 @@ pub fn update_dynamic_ui(
         };
     }
 
-    for (marker, mut bg) in &mut tag_bgs {
-        bg.0 = if cam_state.selected_tag == marker.0 {
-            Color::srgb(0.18, 0.56, 0.64)
-        } else {
-            Color::srgb(0.14, 0.24, 0.30)
-        };
+    for (action, mut bg) in &mut tag_bgs {
+        if let UiAction::SelectTag(cat) = *action {
+            bg.0 = if cam_state.selected_tag == cat {
+                Color::srgb(0.18, 0.56, 0.64)
+            } else {
+                Color::srgb(0.14, 0.24, 0.30)
+            };
+        }
     }
 }
 

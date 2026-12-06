@@ -151,7 +151,8 @@ pub fn read_mobile_touch_input(
                     let delta = (ev.position - touch.move_origin) / 72.0;
                     touch.move_axis = delta.clamp_length_max(1.0);
                 } else if touch.look_touch_id == Some(ev.id) {
-                    touch.look_delta += ev.position - touch.look_last;
+                    let last = touch.look_last;
+                    touch.look_delta += ev.position - last;
                     touch.look_last = ev.position;
                 }
             }
@@ -183,8 +184,7 @@ pub fn update_player_and_dream(
     cam_state: Res<LucidCameraState>,
     log_panel: Res<LogPanelState>,
     mut session: ResMut<GameSession>,
-    mut toast: ResMut<ToastNotice>,
-    mut sfx: ResMut<ProceduralSfx>,
+    (mut toast, mut sfx): (ResMut<ToastNotice>, ResMut<ProceduralSfx>),
     bridge: Res<RuntimeBridge>,
     colliders: Query<&WallCollider>,
     mut rig_q: Query<(&mut PlayerRig, &mut Transform), Without<MainCamera>>,
